@@ -1,0 +1,694 @@
+name: Release
+
+# Releases were built by hand on a developer machine and uploaded by hand.
+# That makes a release depend on whatever happened to be installed on that
+# machine - which torch flavor the venv held, which model files were already
+# cached - and none of it is recorded anywhere. This builds the same
+# artifacts the release scripts build, from a clean checkout, on every tag.
+#
+# Publish by pushing a tag that matches pyproject.toml:
+#
+#   git tag "v$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)" && git push origin --tags
+#
+# Or run it from the Actions tab to rehearse: with "publish" left off it
+# builds every asset and uploads them as workflow artifacts without creating
+# a release. That is how to check a change to the packaging scripts.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Create the GitHub release (off: build the assets only)"
+        type: boolean
+        default: false
+
+# A release must never be cancelled halfway by a later push.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  metadata:
+    name: Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      publish: ${{ steps.resolve.outputs.publish }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # pyproject.toml is the single source of the version: the portable
+      # builders and the Inno Setup output name both read it. A tag that
+      # disagreed would produce a v1.2.3 release full of 0.9.9 files, so
+      # disagreement fails here rather than getting papered over.
+      - name: Resolve and check the version
+        id: resolve
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)"
+          if [ -z "$version" ]; then
+            echo "Could not read version from pyproject.toml" >&2
+            exit 1
+          fi
+
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            if [ "${{ github.ref_name }}" != "v$version" ]; then
+              echo "Tag ${{ github.ref_name }} does not match pyproject.toml version $version." >&2
+              echo "Expected the tag to be v$version." >&2
+              exit 1
+            fi
+            publish=true
+          else
+            publish="${{ inputs.publish }}"
+          fi
+
+          {
+            echo "version=$version"
+            echo "tag=v$version"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "StemLab $version (publish: $publish)"
+
+  python:
+    name: Python distributions
+    runs-on: ubuntu-latest
+    needs: metadata
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Build the wheel and sdist
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: dist/*
+          if-no-files-found: error
+
+  # The VST3 and Standalone binaries do not vary with the torch flavor, so
+  # they are compiled once here and handed to every flavor leg, instead of
+  # four legs each spending the same link-time-optimised Release build.
+  linux-plugin:
+    name: Linux plugin
+    runs-on: ubuntu-latest
+    needs: metadata
+    # The Release plugin build is link-time optimised, so it is slow even
+    # with nothing else in the job.
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config \
+            libasound2-dev libjack-jackd2-dev \
+            libx11-dev libxext-dev libxi-dev libxrandr-dev libxinerama-dev \
+            libxcursor-dev libxcomposite-dev libxrender-dev \
+            libfreetype-dev libfontconfig1-dev libgl1-mesa-dev libpulse-dev
+
+      # scripts/linux/build_plugin.sh downloads JUCE into here on a cold run.
+      - name: Cache JUCE
+        uses: actions/cache@v4
+        with:
+          path: .portable-cache
+          key: juce-9.0.0-${{ runner.os }}
+
+      - name: Build the plugin
+        run: ./scripts/linux/build_plugin.sh
+
+      # tar first: upload-artifact stores plain zip entries, which lose the
+      # execute bits the binaries need and that a .vst3 bundle relies on
+      # surviving intact. The tar travels inside the artifact unchanged.
+      - name: Pack the plugin artefacts
+        run: |
+          tar -C src/plugin/build/StemLabPlugin_artefacts \
+            -cf plugin-artefacts.tar Release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-plugin-artefacts
+          path: plugin-artefacts.tar
+          if-no-files-found: error
+
+  linux:
+    name: Linux (${{ matrix.flavor }})
+    runs-on: ubuntu-latest
+    needs: [metadata, linux-plugin]
+    # The Engine install pulls torch and audio-separator, so this is long by
+    # nature even with the plugin binaries prebuilt.
+    timeout-minutes: 120
+
+    strategy:
+      # One flavor failing must not cancel the other three: a rocm wheel
+      # server having a bad day should still leave a cpu bundle to ship.
+      fail-fast: false
+      matrix:
+        flavor: [cpu, cuda, rocm, xpu]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Measured installed sizes of the torch stack: cpu 0.74GB, cuda 4.75GB,
+      # xpu 7.17GB, rocm 15.36GB - the ROCm wheel carries kernels for every
+      # gfx target. The image leaves about 21GB free, which rocm exceeds once
+      # the tarball is written beside the payload. These four are the standard
+      # removals and none of them is used by this build.
+      - name: Free disk space
+        if: matrix.flavor != 'cpu'
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+                      "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}"
+          df -h /
+
+      # pigz: build.sh compresses the bundle with every core when it is
+      # present, and these payloads reach 15GB.
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config pigz \
+            libasound2-dev libjack-jackd2-dev \
+            libx11-dev libxext-dev libxi-dev libxrandr-dev libxinerama-dev \
+            libxcursor-dev libxcomposite-dev libxrender-dev \
+            libfreetype-dev libfontconfig1-dev libgl1-mesa-dev libpulse-dev
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-plugin-artefacts
+
+      # The tar carries the execute bits and .vst3 bundle layout the
+      # artifact's zip transport would have stripped; unpacking recreates
+      # exactly what a local build_plugin.sh run leaves behind.
+      - name: Unpack the prebuilt plugin
+        run: |
+          mkdir -p src/plugin/build/StemLabPlugin_artefacts
+          tar -C src/plugin/build/StemLabPlugin_artefacts \
+            -xf plugin-artefacts.tar
+          rm plugin-artefacts.tar
+
+      # Never "auto": that resolves against the machine doing the building,
+      # and no runner has a GPU, so every bundle would silently be a cpu one.
+      # Naming each build for the flavor it was compiled against is the whole
+      # point - the filename is the only thing a user has to go on.
+      #
+      # --skip-plugin-build: the binaries came from the linux-plugin job
+      # above; build.sh still verifies they are in place before packaging.
+      - name: Build the self-contained bundle
+        run: ./scripts/linux/build.sh --torch-flavor ${{ matrix.flavor }} --skip-plugin-build
+
+      # The same binaries without the Engine, for anyone who already has a
+      # backend installed. They do not vary with the torch flavor, so one
+      # leg builds them rather than four producing identical copies.
+      - name: Package the plugin on its own
+        if: matrix.flavor == 'cpu'
+        run: |
+          version="${{ needs.metadata.outputs.version }}"
+          artefacts="src/plugin/build/StemLabPlugin_artefacts/Release"
+          name="StemLab-$version-Linux-plugin-only"
+
+          # One directory inside the archive, so extracting it does not
+          # scatter a .vst3 bundle across whatever folder the user was in.
+          staging="$(mktemp -d)/$name"
+          mkdir -p "$staging"
+
+          cp -r "$artefacts/VST3/StemLab.vst3" "$staging/"
+          cp "$artefacts/Standalone/StemLab" "$staging/"
+          cp LICENSE "$staging/"
+
+          cat > "$staging/README.txt" <<EOF
+          StemLab $version - VST3 and Standalone for Linux, without the Engine.
+
+          This archive holds the binaries only. StemLab cannot separate
+          anything until a Python Engine is installed and discoverable - if
+          you do not already have one, download the self-contained bundle
+          instead of this archive.
+
+            StemLab.vst3    copy to ~/.vst3/ and rescan plug-ins in your DAW
+            StemLab         the standalone application
+
+          To build an Engine from a checkout of the repository:
+
+            ./scripts/linux/install_backend.sh          # auto-detect GPU
+            ./scripts/linux/install_backend.sh --cpu    # or --cuda, --rocm, --xpu
+          EOF
+
+          # Absolute output path: -C moves tar into the staging directory, so
+          # a relative -f would land the archive in there with the payload.
+          mkdir -p dist
+          tar -C "$(dirname "$staging")" -czf "$PWD/dist/$name.tar.gz" "$name"
+
+      # A GitHub release asset may not exceed 2GiB, and the GPU bundles do:
+      # the cuda, rocm and xpu torch stacks are 4.75GB, 15.36GB and 7.17GB
+      # installed. Splitting is the same answer StemLab.iss already reaches
+      # for on Windows with DiskSpanning; the release notes carry the one
+      # command that puts a bundle back together.
+      - name: Split anything over the release asset limit
+        run: |
+          limit=$((1900 * 1024 * 1024))
+
+          for archive in dist/*.tar.gz; do
+            # The digest of the whole archive, recorded before any split, so
+            # a reassembled download can be checked against what was built.
+            sha256sum "$archive" | sed 's|dist/||' > "$archive.sha256"
+
+            size="$(stat -c %s "$archive")"
+            if [ "$size" -le "$limit" ]; then
+              continue
+            fi
+
+            echo "Splitting $(basename "$archive") ($size bytes)"
+            split --bytes="$limit" --numeric-suffixes --suffix-length=2 \
+              "$archive" "$archive.part"
+
+            # The parts must explain themselves. The reassembly command lives
+            # in the release notes, but a rehearsal publishes no release - its
+            # artifacts hand someone numbered slices with no note, and a slice
+            # opened on its own is a valid gzip prefix that dies mid-archive,
+            # which reads exactly like a corrupt download.
+            name="$(basename "$archive")"
+            cat > "$archive.README.txt" <<EOF
+          $name was split because a GitHub release asset cannot exceed 2 GiB.
+          Each .partNN is a slice, not an archive - opening one on its own
+          fails partway through and looks like a corrupt download.
+
+          Easiest: download StemLab-Linux-setup.sh from the same place into
+          this folder and run
+
+            bash StemLab-Linux-setup.sh
+
+          It joins the parts, verifies them, installs StemLab into
+          ~/.local/share/StemLab, and removes every downloaded file when done.
+
+          By hand instead: put every part in one folder, join them, verify,
+          then extract:
+
+            cat $name.part* > $name
+            sha256sum -c $name.sha256
+            tar -xzf $name
+          EOF
+
+            rm "$archive"
+          done
+
+          # The one-step setup script ships beside the bundles, tied to this
+          # release so it can download the other assets itself: on a real
+          # release it is the only file anyone needs.
+          sed -e "s|@RELEASE_URL@|https://github.com/${{ github.repository }}/releases/download/${{ needs.metadata.outputs.tag }}|" \
+              -e "s|@VERSION@|${{ needs.metadata.outputs.version }}|" \
+              scripts/linux/StemLab-Linux-setup.sh > dist/StemLab-Linux-setup.sh
+
+      - name: List what was produced
+        run: ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          # One artifact per flavor: v4 artifact names must be unique across
+          # a run, and a shared name would have the legs collide.
+          name: linux-${{ matrix.flavor }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.part*
+            dist/*.tar.gz.sha256
+            dist/*.README.txt
+            dist/StemLab-Linux-setup.sh
+          if-no-files-found: error
+          # Already gzipped. Re-compressing costs minutes and saves nothing.
+          compression-level: 0
+
+  windows:
+    name: Windows (${{ matrix.flavor }})
+    runs-on: windows-latest
+    needs: metadata
+    timeout-minutes: 180
+
+    strategy:
+      # As on Linux: one flavor failing should still leave the others to ship.
+      fail-fast: false
+      matrix:
+        # No rocm. PyTorch publishes no Windows wheel for it - the rocm index
+        # carries Linux wheels only - so an AMD Windows bundle cannot be
+        # built, rather than being merely undesirable.
+        include:
+          - flavor: cpu
+            index: https://download.pytorch.org/whl/cpu
+          - flavor: cuda
+            index: https://download.pytorch.org/whl/cu128
+          - flavor: xpu
+            index: https://download.pytorch.org/whl/xpu
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # The venv, the Engine copied out of it, and the installer's compressed
+      # copy of that are three copies of the same multi-gigabyte tree, and a
+      # GPU torch build is several times the size of the cpu one. The Android
+      # SDK is the largest thing on the image this build cannot use.
+      #
+      # Both drives are reported because the workspace is on D: while the
+      # tools are on C:, so "out of space" can mean either one.
+      - name: Free disk space
+        shell: pwsh
+        run: |
+          Get-PSDrive C, D | Format-Table Name, Used, Free
+          Remove-Item -Recurse -Force "C:\Android" -ErrorAction SilentlyContinue
+          Get-PSDrive C, D | Format-Table Name, Used, Free
+
+      # ffmpeg is copied into the Engine for MP3/OGG/AIFF input; Inno Setup
+      # compiles the installer. Neither ships with the runner image. They land
+      # on PATH for later steps, which start from the updated machine PATH.
+      - name: Install packaging tools
+        shell: pwsh
+        run: |
+          choco install -y --no-progress ffmpeg innosetup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # scripts/win/setup_dev.ps1 creates the venv with "py -3.11", which reads the
+      # registry and so cannot see the interpreter setup-python unpacked.
+      # Creating the venv here first makes the script adopt it instead.
+      - name: Create the development environment
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # PyPI's Windows torch is the cpu build, so left alone every flavor
+      # would produce the same bundle under three different names.
+      #
+      # torch and torchaudio must match in version as well as flavor.
+      # torchaudio's metadata declares no dependency on torch at all, so pip
+      # pairs them freely and gets it wrong: the cpu and xpu indexes carry
+      # torch 2.13 while torchaudio stops at 2.11, and torchaudio ships a
+      # compiled extension linked against one torch. torchaudio is the one
+      # that lags, so it picks the version and torch follows.
+      - name: Install ${{ matrix.flavor }} torch
+        shell: pwsh
+        run: |
+          $python = ".\.venv\Scripts\python.exe"
+
+          & $python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & $python -m pip install --index-url "${{ matrix.index }}" torchaudio
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $version = & $python -c "from importlib.metadata import version; print(version('torchaudio').split('+')[0])"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Pinning torch to torchaudio $version"
+
+          & $python -m pip install --index-url "${{ matrix.index }}" `
+            "torch==$version" "torchaudio==$version"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Freeze the pair. The editable install that follows resolves
+          # against PyPI, where a newer torch exists for every flavor, and a
+          # constraint is the only thing stopping it quietly substituting one
+          # - which is how a cuda leg ended up shipping 2.13.0+cpu.
+          $pinned = & $python -c "from importlib.metadata import version; print('torch==' + version('torch')); print('torchaudio==' + version('torchaudio'))"
+          Set-Content -Path "torch-constraints.txt" -Value $pinned -Encoding ASCII
+          Get-Content "torch-constraints.txt"
+
+      # This installs the dependency set the released Engine is made of: the
+      # portable builder assembles the Engine by copying this venv's
+      # site-packages. It runs the Python test suite as its last step.
+      - name: Install dependencies and run the tests
+        shell: pwsh
+        env:
+          PIP_CONSTRAINT: torch-constraints.txt
+        # -SkipTorchInstall: the flavor torch installed above must survive;
+        # setup_dev would otherwise replace it with its default backend build.
+        run: .\scripts\win\setup_dev.ps1 -SkipTorchInstall
+
+      # The venv is what the Engine is copied from, so a substitution here
+      # ships a broken bundle. Checking beats trusting the constraint, and
+      # importing torchaudio is the check: that loads its compiled extension
+      # against the installed torch, which is the exact failure being
+      # guarded against.
+      - name: Check torch and torchaudio still match
+        shell: pwsh
+        run: |
+          & ".\.venv\Scripts\python.exe" -c @"
+          import sys, torch, torchaudio
+          print('torch     ', torch.__version__)
+          print('torchaudio', torchaudio.__version__)
+          flavor = '${{ matrix.flavor }}'
+          if torch.__version__.split('+')[0] != torchaudio.__version__.split('+')[0]:
+              sys.exit('torch and torchaudio versions diverged; the Engine would be broken.')
+          if flavor == 'cuda' and '+cu' not in torch.__version__:
+              sys.exit('expected a cuda torch, got ' + torch.__version__)
+          if flavor == 'xpu' and '+xpu' not in torch.__version__:
+              sys.exit('expected an xpu torch, got ' + torch.__version__)
+          "@
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # -SkipTests because the step above already ran them against this exact
+      # tree. The script builds the plugin, assembles the portable payload
+      # (Engine, ffmpeg, Ableton bridge) and compiles the installer. The
+      # installer names itself for the torch build it finds in the payload,
+      # so the asset name comes from the bundle rather than from this label.
+      - name: Build the portable payload and the installer
+        shell: pwsh
+        run: .\scripts\win\build_installer_windows.ps1 -SkipTests
+
+      # The one-step setup script ships beside the installers, tied to this
+      # release so it can download the other assets itself: on a real
+      # release it is the only file a Windows user needs.
+      - name: Stage the one-download setup script
+        shell: pwsh
+        run: |
+          $Url = "https://github.com/${{ github.repository }}/releases/download/${{ needs.metadata.outputs.tag }}"
+          (Get-Content scripts/win/StemLab-Windows-setup.ps1 -Raw).
+            Replace('@RELEASE_URL@', $Url).
+            Replace('@VERSION@', '${{ needs.metadata.outputs.version }}') |
+            Set-Content dist/StemLab-Windows-setup.ps1 -NoNewline
+
+      - name: Report disk use
+        if: always()
+        shell: pwsh
+        run: Get-PSDrive C, D | Format-Table Name, Used, Free
+
+      # The binaries do not vary with the torch flavor, so one leg builds
+      # them rather than three producing identical copies that would then
+      # collide on the artifact name.
+      - name: Package the plugin on its own
+        if: matrix.flavor == 'cpu'
+        shell: pwsh
+        run: |
+          $version = "${{ needs.metadata.outputs.version }}"
+          $artefacts = "src\plugin\build\StemLabPlugin_artefacts\Release"
+          $name = "StemLab-$version-Windows-plugin-only"
+
+          # One folder inside the archive, so extracting it does not scatter a
+          # .vst3 bundle across whatever folder the user was in.
+          $staging = Join-Path $env:RUNNER_TEMP "plugin-only"
+          $payload = Join-Path $staging $name
+
+          Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $payload -Force | Out-Null
+
+          Copy-Item -Recurse "$artefacts\VST3\StemLab.vst3" $payload
+          Copy-Item "$artefacts\Standalone\StemLab.exe" $payload
+          Copy-Item "LICENSE" $payload
+
+          @(
+            "StemLab $version - VST3 and Standalone for Windows, without the Engine.",
+            "",
+            "This archive holds the binaries only. StemLab cannot separate",
+            "anything until a Python Engine is installed and discoverable - if",
+            "you do not already have one, run the installer instead of using",
+            "this archive.",
+            "",
+            "  StemLab.vst3   copy to C:\Program Files\Common Files\VST3\",
+            "  StemLab.exe    the standalone application"
+          ) | Set-Content -Path (Join-Path $payload "README.txt") -Encoding UTF8
+
+          Compress-Archive -Path $payload `
+            -DestinationPath "dist\$name.zip" `
+            -Force
+
+      - name: List what was produced
+        shell: pwsh
+        run: Get-ChildItem dist | Format-Table Name, Length
+
+      # The installer, not the portable folder: the installer already carries
+      # the whole payload, so uploading both would double a multi-gigabyte
+      # transfer to say the same thing twice. DiskSpanning in StemLab.iss
+      # splits the output, so the .bin slices are part of the release - the
+      # setup .exe will not run without them.
+      - uses: actions/upload-artifact@v4
+        with:
+          # One artifact per flavor: v4 names must be unique across a run.
+          name: windows-${{ matrix.flavor }}
+          path: |
+            dist/StemLab-Setup-*.exe
+            dist/StemLab-Setup-*.bin
+            dist/StemLab-*-Windows-plugin-only.zip
+            dist/StemLab-Windows-setup.ps1
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish
+    runs-on: ubuntu-latest
+    needs: [metadata, python, linux, windows]
+    if: needs.metadata.outputs.publish == 'true'
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      # The unfiltered download above also brings the plugin binaries the
+      # linux-plugin job handed to the flavor legs. That tar is plumbing
+      # between jobs, not an asset - the released plugin-only archive is
+      # packaged (with README and LICENSE) by the cpu leg.
+      - name: Drop the inter-job plugin tar
+        run: rm assets/plugin-artefacts.tar
+
+      - name: Checksum every asset
+        working-directory: assets
+        run: |
+          # Written outside the directory first: a redirect straight into it
+          # races the find, which would then hash a half-written SHA256SUMS.
+          sums="$RUNNER_TEMP/SHA256SUMS"
+          find . -maxdepth 1 -type f -printf '%P\0' \
+            | sort -z \
+            | xargs -0 sha256sum > "$sums"
+          mv "$sums" SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Write the release notes
+        run: |
+          cat > release-notes.md <<'NOTES'
+          ## Which download
+
+          | File | What it is |
+          | --- | --- |
+          | `StemLab-Windows-setup.ps1` | **Windows - the only file you need.** Right-click it, "Run with PowerShell", and pick a flavor - it downloads that installer (and its `.bin` slices, if any), verifies it, runs it, and deletes the downloads. |
+          | `StemLab-Setup-*-<flavor>.exe` (+ `.bin` slices, if any) | **Windows installer.** What the script above fetches; grab it by hand if you prefer. An installer that ships with `.bin` slices needs every one of them in the same folder before the `.exe` will start. Installs the app, the VST3 and the Engine; no Python needed. Pick the flavor for your hardware. |
+          | `StemLab-Linux-setup.sh` | **Linux - the only file you need.** Run `bash StemLab-Linux-setup.sh <flavor>` (e.g. `xpu`) and it downloads that bundle from this release, verifies it, installs it into `~/.local/share/StemLab` (override with `STEMLAB_INSTALL_DIR`), and removes every downloaded file, itself included. |
+          | `StemLab-*-Linux-<flavor>.tar.gz` | **Linux, self-contained.** What the script above fetches; grab it by hand if you prefer (every `.partNN`, if split, plus the `.sha256`). Includes the Engine; no Python needed. Pick the flavor for your hardware - see below. |
+          | `StemLab-*-plugin-only.*` | The VST3 and Standalone binaries alone, for anyone who already has an Engine installed. |
+          | `stemlab_open-*.whl`, `stemlab_open-*.tar.gz` | The Python package on its own, for command-line use. |
+
+          `SHA256SUMS` covers every file above.
+
+          ## Which flavor
+
+          | Flavor | For | Linux | Windows |
+          | --- | --- | :---: | :---: |
+          | `cpu` | no GPU offload | yes | yes |
+          | `cuda` | NVIDIA | yes | yes |
+          | `xpu` | Intel Arc / Xe | yes | yes |
+          | `rocm` | AMD (RDNA2+) | yes | **no** |
+
+          There is no AMD build for Windows because PyTorch publishes no ROCm
+          wheel for it. AMD cards on Windows should take `cpu`.
+
+          Every GPU build also runs on the CPU, so a `cuda` bundle on a machine
+          without an NVIDIA card still separates - just without the offload.
+          Take `cpu` if you want the smallest download and do not need a GPU.
+
+          Each bundle is named for the torch build it actually contains, read
+          out of the assembled Engine rather than from what the build was
+          asked for, so a filename cannot claim hardware support the payload
+          does not have.
+
+          ## Reassembling a split bundle
+
+          A GitHub release asset cannot exceed 2 GiB, and the GPU bundles do.
+          Those arrive as numbered parts beside a `.sha256` for the joined
+          file and a `README.txt` repeating these steps. Download every part
+          into one folder and either run the setup script there:
+
+          ```
+          bash StemLab-Linux-setup.sh
+          ```
+
+          or join, verify, and extract by hand:
+
+          ```
+          cat StemLab-<version>-Linux-rocm.tar.gz.part* > StemLab-<version>-Linux-rocm.tar.gz
+          sha256sum -c StemLab-<version>-Linux-rocm.tar.gz.sha256
+          tar -xzf StemLab-<version>-Linux-rocm.tar.gz
+          ```
+
+          A Windows installer over the limit is split by Inno Setup instead,
+          into `.bin` slices beside its `.exe`; smaller flavors are a single
+          `.exe`. Slices reassemble themselves - download them next to their
+          `.exe` and run it - and are named for their own installer, so
+          slices from different flavors never mix.
+
+          Model weights download on first use on Linux; the Windows installer
+          carries them.
+          NOTES
+
+          # GitHub's own generated notes - the commit and contributor list -
+          # appended below the hand-written part. This needs the tag to exist
+          # on the remote, which it does for a tag push but need not for a
+          # manual run, so a failure here costs the changelog and nothing else.
+          if gh api "repos/${{ github.repository }}/releases/generate-notes" \
+               -f tag_name="${{ needs.metadata.outputs.tag }}" \
+               --jq .body > generated-notes.md 2>/dev/null; then
+            printf '\n---\n\n' >> release-notes.md
+            cat generated-notes.md >> release-notes.md
+          else
+            echo "Skipping the generated changelog: the tag is not on the remote yet."
+          fi
+
+          cat release-notes.md
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Created as a draft and flipped at the end, so a failed upload leaves an
+      # unpublished draft to delete rather than a public release missing half
+      # its files.
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ needs.metadata.outputs.tag }}" \
+            --title "StemLab ${{ needs.metadata.outputs.version }}" \
+            --target "${{ github.sha }}" \
+            --notes-file release-notes.md \
+            --draft
+
+      - name: Upload the assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ needs.metadata.outputs.tag }}" \
+            assets/* --clobber
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release edit "${{ needs.metadata.outputs.tag }}" \
+            --draft=false --latest

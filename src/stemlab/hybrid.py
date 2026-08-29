@@ -1,0 +1,456 @@
+"""Fuse RoFormer and Demucs estimates in the time-frequency domain."""
+
+from __future__ import annotations
+
+import math
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+from scipy.signal import istft, stft
+
+from .audio import STEM_NAMES, find_stem_file, load_audio, peak_normalize, save_audio
+
+# RoFormer preference when the two models disagree strongly. Agreement tends
+# toward an even 50/50 fusion. These are intentionally conservative rather
+# than pretending that either model is universally better.
+ROFORMER_PREFERENCE = {
+    "vocals": 0.64,
+    "drums": 0.46,
+    "bass": 0.54,
+    "guitar": 0.60,
+    "piano": 0.60,
+    "other": 0.55,
+}
+
+
+def _pad_to_length(audio: np.ndarray, length: int) -> np.ndarray:
+    if audio.shape[1] == length:
+        return audio
+
+    if audio.shape[1] > length:
+        return audio[:, :length]
+
+    pad = length - audio.shape[1]
+    return np.pad(
+        audio,
+        ((0, 0), (0, pad)),
+        mode="constant",
+    )
+
+
+def _fuse_channels(
+    roformer: np.ndarray,
+    demucs: np.ndarray,
+    roformer_preference: float,
+    n_fft: int = 2048,
+    hop: int = 512,
+) -> np.ndarray:
+    """Fuse matching ``[channels, samples]`` blocks in one batched transform.
+
+    scipy's stft/istft operate along the last axis, so every channel goes
+    through a single call; the fusion math itself is elementwise and is
+    bit-identical to transforming each channel on its own.
+    """
+    if roformer.size == 0:
+        return roformer.astype(np.float32, copy=True)
+
+    # scipy shrinks nperseg to the signal length but leaves noverlap alone,
+    # so a block shorter than the overlap raises "noverlap must be less than
+    # nperseg". Clamp both to what this block can actually support.
+    frames = int(roformer.shape[-1])
+    nperseg = min(n_fft, frames)
+    noverlap = min(n_fft - hop, nperseg - 1)
+
+    if nperseg < 2:
+        # Sub-frame remainder: a straight blend is indistinguishable from a
+        # transform at this length and cannot fail.
+        blended = roformer_preference * roformer + (1.0 - roformer_preference) * demucs
+        return blended.astype(np.float32, copy=False)
+
+    _, _, zr = stft(
+        roformer,
+        nperseg=nperseg,
+        noverlap=noverlap,
+        window="hann",
+        boundary="zeros",
+        padded=True,
+    )
+
+    _, _, zd = stft(
+        demucs,
+        nperseg=nperseg,
+        noverlap=noverlap,
+        window="hann",
+        boundary="zeros",
+        padded=True,
+    )
+
+    mag_r = np.abs(zr)
+    mag_d = np.abs(zd)
+
+    eps = np.float32(1e-7)
+
+    # 1 when the two models agree on local magnitude, approaching 0 as their
+    # estimates diverge. The log-ratio makes equal relative disagreements act
+    # similarly at quiet and loud levels.
+    disagreement = np.abs(np.log((mag_r + eps) / (mag_d + eps)))
+    agreement = np.exp(-disagreement).astype(np.float32)
+
+    # Agreement -> 50/50 consensus.
+    # Disagreement -> gently favor the model with the stronger prior for this
+    # stem instead of blindly averaging contradictory estimates.
+    weight_r = (0.5 * agreement + roformer_preference * (1.0 - agreement)).astype(np.float32)
+
+    weight_d = 1.0 - weight_r
+
+    mixed_complex = weight_r * zr + weight_d * zd
+
+    target_magnitude = weight_r * mag_r + weight_d * mag_d
+
+    # Straight complex averaging can accidentally cancel when the models have
+    # small phase differences. Restore the intended weighted magnitude while
+    # retaining the blended phase.
+    mixed_magnitude = np.abs(mixed_complex)
+    fused = mixed_complex * (target_magnitude / (mixed_magnitude + eps))
+
+    _, audio = istft(
+        fused,
+        nperseg=nperseg,
+        noverlap=noverlap,
+        window="hann",
+        input_onesided=True,
+        boundary=True,
+    )
+
+    return np.asarray(
+        audio[..., :frames],
+        dtype=np.float32,
+    )
+
+
+def _fuse_audio_chunk(
+    roformer: np.ndarray,
+    demucs: np.ndarray,
+    stem: str,
+) -> np.ndarray:
+    channels = min(
+        roformer.shape[0],
+        demucs.shape[0],
+    )
+
+    return _fuse_channels(
+        roformer[:channels],
+        demucs[:channels],
+        ROFORMER_PREFERENCE.get(stem, 0.55),
+    )
+
+
+def fuse_stem_pair(
+    roformer_path: Path,
+    demucs_path: Path,
+    output_path: Path,
+    stem: str,
+    chunk_seconds: float = 16.0,
+    overlap_seconds: float = 0.35,
+) -> tuple[np.ndarray, int]:
+    """Fuse one matching pair of model outputs and write a normalized WAV.
+
+    Returns the exact ``[channels, samples]`` float32 audio and sample rate
+    just written, so a same-process caller can keep working on the array
+    without decoding the file again.
+    """
+    roformer, sr = load_audio(
+        roformer_path,
+        stereo=True,
+    )
+
+    demucs, _ = load_audio(
+        demucs_path,
+        target_sr=sr,
+        stereo=True,
+    )
+
+    length = max(
+        roformer.shape[1],
+        demucs.shape[1],
+    )
+
+    roformer = _pad_to_length(roformer, length)
+    demucs = _pad_to_length(demucs, length)
+
+    result = np.zeros_like(
+        roformer,
+        dtype=np.float32,
+    )
+
+    weight = np.zeros(
+        length,
+        dtype=np.float32,
+    )
+
+    chunk = max(
+        4096,
+        int(round(chunk_seconds * sr)),
+    )
+
+    overlap = max(
+        0,
+        min(
+            chunk // 3,
+            int(round(overlap_seconds * sr)),
+        ),
+    )
+
+    step = max(
+        1,
+        chunk - overlap,
+    )
+
+    # A trailing chunk shorter than one analysis frame cannot be transformed
+    # (scipy shrinks nperseg to the block but keeps noverlap, then refuses).
+    # Pulling such a tail back into the previous chunk keeps every block
+    # transformable; the overlap weighting below already handles the extra
+    # overlap that creates.
+    minimum_chunk = 4096
+
+    starts = []
+
+    for start in range(0, length, step):
+        if start > 0 and length - start < minimum_chunk:
+            starts.append(max(0, length - chunk))
+            break
+
+        starts.append(start)
+
+    for start in starts:
+        end = min(
+            length,
+            start + chunk,
+        )
+
+        fused = _fuse_audio_chunk(
+            roformer[:, start:end],
+            demucs[:, start:end],
+            stem,
+        )
+
+        local_length = end - start
+
+        if fused.shape[1] < local_length:
+            fused = _pad_to_length(
+                fused,
+                local_length,
+            )
+        else:
+            fused = fused[:, :local_length]
+
+        envelope = np.ones(
+            local_length,
+            dtype=np.float32,
+        )
+
+        if overlap > 0:
+            fade = min(
+                overlap,
+                local_length // 2,
+            )
+
+            if start > 0 and fade > 0:
+                phase = np.linspace(
+                    0.0,
+                    math.pi / 2.0,
+                    fade,
+                    endpoint=True,
+                    dtype=np.float32,
+                )
+                envelope[:fade] = np.sin(phase) ** 2
+
+            if end < length and fade > 0:
+                phase = np.linspace(
+                    math.pi / 2.0,
+                    0.0,
+                    fade,
+                    endpoint=True,
+                    dtype=np.float32,
+                )
+                envelope[-fade:] = np.sin(phase) ** 2
+
+        result[:, start:end] += fused * envelope[None, :]
+
+        weight[start:end] += envelope
+
+        if end >= length:
+            break
+
+    result /= np.maximum(
+        weight[None, :],
+        1e-6,
+    )
+
+    result = peak_normalize(result, peak=0.999)
+
+    save_audio(
+        output_path,
+        result,
+        sr,
+    )
+
+    return result, sr
+
+
+def fuse_stem_folders(
+    roformer_dir: str | Path,
+    demucs_dir: str | Path,
+    output_dir: str | Path,
+    log_callback: Callable[[str], None] | None = None,
+    progress_callback: Callable[[int, int, str], None] | None = None,
+    ready_callback: Callable[[str, Path], None] | None = None,
+    fused_callback: Callable[[str, np.ndarray, int], None] | None = None,
+) -> list[Path]:
+    """Fuse all six named stems from two model-output directories.
+
+    The stems are independent, so they run on a small thread pool: scipy's
+    FFT work releases the GIL, and threads share the audio buffers that
+    worker processes would have to re-import and copy.
+
+    ``progress_callback(count, total, stem)`` stays monotonic regardless of
+    which stem finishes first - ``count`` is the number of finished stems,
+    ``stem`` names one still in flight - and ends with ``(total, total,
+    "")`` once everything is written. ``ready_callback(stem, path)`` fires
+    once per stem as it lands, naming the stem that actually finished
+    rather than the in-flight one the progress label carries. All callbacks
+    fire on the calling thread. ``fused_callback(stem, audio, sr)`` hands
+    over the ``[channels, samples]`` float32 array exactly as written to
+    disk, letting a same-process caller skip re-decoding that file. It is
+    a handover, not a collection: nothing here references the array once
+    the callback returns, so a stem the caller does not keep is freed while
+    the rest of the folder is still fusing.
+    """
+    roformer_dir = Path(roformer_dir)
+    demucs_dir = Path(demucs_dir)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Resolve every input before any work starts so a missing stem fails
+    # the job before compute is spent, never after five stems are fused.
+    jobs: list[tuple[str, Path, Path, Path]] = []
+
+    for stem in STEM_NAMES:
+        roformer_path = find_stem_file(
+            roformer_dir,
+            stem,
+        )
+        demucs_path = find_stem_file(
+            demucs_dir,
+            stem,
+        )
+        if roformer_path is None or demucs_path is None:
+            missing = roformer_dir if roformer_path is None else demucs_dir
+            raise FileNotFoundError(f"Could not find {stem} in {missing}")
+
+        jobs.append((stem, roformer_path, demucs_path, output_dir / f"{stem}.wav"))
+
+    if log_callback:
+        for stem, *_ in jobs:
+            log_callback(
+                f"Hybrid fusion: {stem} "
+                f"(RoFormer preference {ROFORMER_PREFERENCE.get(stem, 0.55):.2f})"
+            )
+
+    total = len(jobs)
+
+    if progress_callback:
+        progress_callback(0, total, jobs[0][0])
+
+    # Cancellation arrives as an exception out of a progress or log callback
+    # (or a worker); stems that have not started yet must then never start.
+    abort = threading.Event()
+
+    # A future holds its result until the future itself is dropped, and
+    # as_completed keeps every future for the length of the loop below, so
+    # returning fused audio would pin all six full-length arrays until the
+    # whole folder is done. A worker parks its result here instead and the
+    # loop lifts it straight back out, leaving only the stems still in
+    # flight and whatever the caller chose to keep.
+    handoff: dict[str, tuple[np.ndarray, int]] = {}
+
+    def fuse_one(
+        stem: str,
+        roformer_path: Path,
+        demucs_path: Path,
+        output_path: Path,
+    ) -> bool:
+        if abort.is_set():
+            return False
+
+        fused = fuse_stem_pair(
+            roformer_path=roformer_path,
+            demucs_path=demucs_path,
+            output_path=output_path,
+            stem=stem,
+        )
+
+        if fused_callback is not None:
+            handoff[stem] = fused
+
+        return True
+
+    pending = [stem for stem, *_ in jobs]
+    finished = 0
+
+    outputs = {stem: output_path for stem, _roformer, _demucs, output_path in jobs}
+
+    # Two workers, not more: each in-flight stem holds three full-length
+    # stereo arrays plus STFT scratch, and fusion runs right after the model
+    # stages already pushed peak memory - halving the concurrency keeps the
+    # gain (the tail is the slowest stem, not the sum) without doubling the
+    # footprint again.
+    with ThreadPoolExecutor(max_workers=min(2, os.cpu_count() or 1)) as pool:
+        futures = {
+            pool.submit(fuse_one, stem, roformer_path, demucs_path, output_path): stem
+            for stem, roformer_path, demucs_path, output_path in jobs
+        }
+
+        try:
+            for future in as_completed(futures):
+                written = future.result()
+                stem = futures[future]
+
+                if not written:
+                    continue
+
+                if fused_callback is not None:
+                    # Unpacked straight out of the parking slot: no local
+                    # here outlives the call, so the array survives only as
+                    # long as the callback wants it.
+                    fused_callback(stem, *handoff.pop(stem))
+
+                pending.remove(stem)
+                finished += 1
+
+                if ready_callback:
+                    # The stem this future carried, not the one the progress
+                    # label below names: that one is still in flight.
+                    ready_callback(stem, outputs[stem])
+
+                # Monotonic by construction: the finished count only grows,
+                # and the label names work still in progress.
+                if pending and progress_callback:
+                    progress_callback(finished, total, pending[0])
+        except BaseException:
+            abort.set()
+            for future in futures:
+                future.cancel()
+            # A propagating exception keeps this frame alive through its
+            # traceback; anything already parked would ride along with it.
+            handoff.clear()
+            raise
+
+    if progress_callback:
+        progress_callback(total, total, "")
+
+    return [output_path for *_, output_path in jobs]

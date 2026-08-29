@@ -1,26 +1,71 @@
-# FI-STEM Developer Guide
+# StemLab Developer Guide
 
-This guide maps the moving parts of FI-STEM so changes can stay focused and
+This guide maps the moving parts of StemLab so changes can stay focused and
 easy to verify.
 
 ## Setup
 
-From the repository root:
+### Windows
+
+Requires Visual Studio (Desktop development with C++ and CMake tools),
+Python 3.11 (NVIDIA/CPU) or Python 3.12 (experimental AMD ROCm), and FFmpeg
+on `PATH`. From the repository root, choose a runtime backend - NVIDIA is
+the recommended default:
 
 ```powershell
-.\scripts\setup_dev.ps1
-.\scripts\build_plugin.ps1
-& ".\plugin\build\FIStemPlugin_artefacts\Release\Standalone\FI-STEM.exe"
+.\scripts\win\setup_dev.ps1 -Backend nvidia   # recommended/default
+.\scripts\win\setup_dev.ps1 -Backend cpu      # universal fallback, slower
+.\scripts\win\setup_dev.ps1 -Backend amd      # AMD ROCm, experimental
+
+.\scripts\win\build_plugin.ps1   # Standalone + VST3
+& ".\src\plugin\build\StemLabPlugin_artefacts\Release\Standalone\StemLab.exe"
+.\scripts\win\install_ableton.ps1   # VST3 + Ableton Remote Script
 ```
 
-Run the Python tests with:
+NVIDIA and CPU setup create `.venv`. AMD setup creates a separate
+`.venv-amd` and never converts an existing Python 3.11 environment. Setup
+installs and verifies a pinned backend-specific PyTorch build before
+installing StemLab plus its development/recursive dependencies, then runs
+the unit tests. A separate CUDA Toolkit is not required because the NVIDIA
+wheel packages its CUDA runtime. AMD ROCm support is experimental and
+currently requires Windows 11, Python 3.12, AMD's supported driver, and
+hardware in AMD's compatibility matrix.
+
+See [ableton.md](ableton.md) for the Ableton setup and workflow.
+
+### Linux
+
+No venv or system Python needed. Everything in one bundle:
+
+```bash
+./scripts/linux/build.sh
+cd dist/StemLab-*-Linux-* && ./install.sh
+```
+
+`./scripts/linux/build_plugin.sh` builds the Standalone and VST3 on their
+own for plugin development; the bundle's `install.sh` is the installer.
+
+See [linux.md](linux.md) for dependencies, GPU flavors, and the REAPER
+workflow.
+
+## Test
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m pytest -q    # python3 -m pytest tests -q on Linux
 ```
 
-`tests/` contains unit tests for behavior that should remain stable. Keep them
-green before and after code changes.
+The tests use synthetic audio; they download no models and need no DAW.
+`tests/` contains unit tests for behavior that should remain stable. Keep
+them green before and after code changes.
+
+## Command Line
+
+```powershell
+.\.venv\Scripts\stemlab-separate.exe --input "song.wav" --output ".\output"
+```
+
+Use `--engine roformer|demucs|hybrid`; add `--no-refine` to keep the raw
+model output.
 
 ## Runtime Flow
 
@@ -36,60 +81,79 @@ PluginEditor button callback
     -> optional refinement
     -> WAV files + JSON manifest
     -> PluginProcessor notices completion
-    -> PluginEditor refreshes waveforms and buttons
+    -> PluginEditor refreshes the lanes and footer
 ```
 
-Model inference runs in a child process so the audio/UI threads stay responsive.
+Model inference runs in a child process so the audio/UI threads stay
+responsive. While a job runs the Separate control reads **Cancel**, which
+asks the engine's watchdog to shut the whole job down.
 
-When **Send Selected** is used in Ableton:
+When **Send Stems** is used in Ableton:
 
 ```text
 PluginProcessor sends manifest path over localhost UDP
-    -> FIStemRemote validates the manifest
+    -> StemLabRemote validates the manifest
     -> Ableton creates tracks and audio clips on its main thread
-    -> FIStemRemote writes progress/ack JSON
+    -> StemLabRemote writes progress/ack JSON
     -> PluginProcessor polls that JSON and updates the UI
 ```
 
 ## C++ Plugin
 
-### `plugin/Source/PluginEditor.h/.cpp`
+### `src/plugin/Source/PluginEditor.h/.cpp`
 
-Owns the visible UI:
+Owns the visible UI (the Nocturne 1a "Lanes" panel):
 
-- `StemWaveformComponent` draws and seeks waveforms.
-- `RecursiveStemRowComponent` renders one adaptive-tree child.
+- `StemLaneWaveform` draws one lane's bar waveform and seeks the shared
+  transport; dragging it exports the stem file.
+- `StemLaneComponent` renders one stem lane (root or adaptive child).
 - `StemLabAudioProcessorEditor` creates controls, lays them out, and turns
   button clicks into processor calls.
 
-Use this area for labels, colors, row sizing, menus, and layout. Keep file
-processing and model-selection logic in the processor/Python layer.
+Use this area for labels, menus, and layout. Colors, fonts, and dimensions
+live as named tokens in `src/plugin/Source/StemLabTheme.h`; stock-widget drawing
+and icons live in `src/plugin/Source/StemLabLookAndFeel.*`, and the custom
+Nocturne widgets (checkbox, split control, scrubber, segmented control, ...)
+in `src/plugin/Source/StemLabWidgets.*`. Keep file processing and
+model-selection logic in the processor/Python layer.
 
-### `plugin/Source/PluginProcessor.h/.cpp`
+### `src/plugin/Source/PluginProcessor.h/.cpp`
 
 Owns application state and external work:
 
 - captures host, physical-input, or system-loopback audio;
-- launches and monitors Python jobs;
+- launches and monitors Python jobs (progress, ETA, cancel watchdog);
 - reads manifests/progress files;
-- previews completed audio;
-- communicates with `FIStemRemote`.
+- runs the shared monitoring transport: the per-stem mix with lane
+  solo/mute, the Original | Stems A/B switch, and child-stem audition;
+- communicates with `StemLabRemote`.
 
 JUCE callbacks such as `processBlock`, `prepareToPlay`, and
 `getStateInformation` are framework entry points. Keep their real-time and
 threading constraints in mind when editing them.
+
+### `src/plugin/Source/Waveform*.h/.cpp`
+
+Pure helpers behind the lanes: `WaveformGrid.h` (beat-grid math),
+`WaveformAnalysis.h` (JUCE-free spectral analysis), and `WaveformCache.*`
+(peak caching for lane drawing). The first two are exercised directly by
+`src/plugin/Tests/` via CTest (`BUILD_TESTING`), without standing up a plugin.
 
 ## Python Engine
 
 | Module | Responsibility |
 | --- | --- |
 | `audio.py` | Shared WAV/FLAC loading, saving, resampling, and stem lookup |
+| `cli.py` | `stemlab-separate` / `stemlab-refine` / `stemlab-models` entries |
 | `pipeline.py` | Public router for RoFormer, Demucs, hybrid, and refinement |
 | `pretrained.py` | BS-RoFormer process adapter |
+| `bs_roformer_cli.py` | Relocatable launcher for `bs-roformer-infer` |
 | `demucs_backend.py` | Demucs process adapter and output normalization |
 | `hybrid.py` | Spectral fusion of model estimates |
+| `device.py` | Device selection for PyTorch backends (CUDA/XPU/CPU) |
 | `plugin_job.py` | JUCE command arguments, progress files, Ableton manifest |
-| `runtime.py` | Child-process output and progress handling |
+| `recursive_job.py` | JUCE command bridge for adaptive stem jobs |
+| `runtime.py` | Child-process output, progress/ETA, and cancel watchdog |
 | `analysis_cache.py` | Local SQLite analysis/MIDI cache and corrections |
 | `beat_tracking.py` | Offline Beat This! inference and beat interpretation |
 | `source_analysis.py` | Optional source key/BPM analysis |
@@ -107,7 +171,7 @@ threading constraints in mind when editing them.
 
 Two JSON files connect otherwise separate pieces of the system:
 
-- `stemlab_ableton_manifest.json` connects Python output to `FIStemRemote`.
+- `stemlab_ableton_manifest.json` connects Python output to `StemLabRemote`.
 - `recursive_manifest.json` schema 2 connects Python adaptive jobs to the JUCE
   recursive stem tree.
 
@@ -139,36 +203,49 @@ For Python changes:
 
 For C++ changes:
 
-1. Keep UI edits in `PluginEditor`.
-2. Keep state, jobs, manifests, and audio-preview edits in `PluginProcessor`.
-3. Build with `.\scripts\build_plugin.ps1`.
-4. Smoke-test the Standalone app.
+1. Keep UI edits in `PluginEditor`; take visual values from `StemLabTheme.h`.
+2. Keep state, jobs, manifests, and monitoring edits in `PluginProcessor`.
+3. Build with `.\scripts\win\build_plugin.ps1` (Linux: `./scripts/linux/build_plugin.sh`).
+4. Run the plugin unit tests via CTest when `Waveform*` helpers change.
+5. Smoke-test the Standalone app.
+
+## Build A Release
+
+Push a tag matching the version in `pyproject.toml` and
+`.github/workflows/release.yml` builds, checksums, and publishes every asset
+(Windows installers, Linux bundles, plugin binaries, wheel/sdist). A
+mismatched tag fails the run. Run the workflow manually with publish off to
+test packaging changes.
+
+Bundles are built per torch flavor: `cpu`, `cuda` and `xpu` on both
+platforms, plus `rocm` on Linux only - PyTorch publishes no ROCm wheel for
+Windows. Each is named for the torch build it actually contains, read out of
+the assembled Engine rather than from what the build was asked for.
+
+Locally: `.\scripts\win\build_portable_windows.ps1` then
+`.\scripts\win\build_installer_windows.ps1 -SkipPortableBuild` on Windows;
+`./scripts/linux/build.sh --torch-flavor cpu` on Linux.
+
+No bundle carries model weights. Each model downloads the first time it is
+used, is rejected unless it matches a recorded length and digest, and is
+named in the status area while it runs.
 
 ## Generated Files
 
-These directories are generated and ignored:
-
-```text
-.venv/
-.substem-venv/
-.portable-cache/
-.vs/
-dist/
-plugin/build/
-**/__pycache__/
-*.egg-info/
-```
-
-Edit source files under `stemlab/`, `plugin/Source/`,
-`integrations/ableton/FIStemRemote/`, or `tests/`. Do not edit generated
-copies under `plugin/build`.
+`.venv/`, `.substem-venv/`, `.portable-cache/`, `.vs/`, `dist/`,
+`src/plugin/build/`, `__pycache__/`, and `*.egg-info/` are generated and
+ignored. Edit sources under `src/stemlab/`, `src/plugin/Source/`,
+`src/integrations/ableton/StemLabRemote/`, or `tests/` - never the copies under
+`src/plugin/build`.
 
 ## Current Limits
 
-- Release-model downloads happen during deliberate staging, never during normal
-  installed runtime operation.
+- Model weights are downloaded on first use, not shipped: no bundle carries
+  them, each is rejected unless it matches a recorded length and digest, and
+  the download is named in the status area while it runs. The first
+  separation on a fresh install is therefore slower than the ones after it.
 - Guitar/piano/other adaptive splitting is DSP-based and experimental.
 - Source-count estimates are recursion heuristics, not literal musician counts.
 - `PluginProcessor.cpp`, `PluginEditor.cpp`, and
-  `integrations/ableton/FIStemRemote/__init__.py`
+  `src/integrations/ableton/StemLabRemote/__init__.py`
   remain the largest modules and should be split one responsibility at a time.
