@@ -53,6 +53,11 @@ juce_add_plugin(FIStemPlugin
 juce_add_binary_data(FIStemAssets
     SOURCES
         Resources/FIStemIcon.png
+        # Inter, under the SIL Open Font License (Resources/fonts/OFL.txt).
+        # Registered by StemLabLookAndFeel; the interface falls back to the
+        # platform face if these are ever absent.
+        Resources/fonts/Inter-Regular.ttf
+        Resources/fonts/Inter-Medium.ttf
 )
 
 target_sources(FIStemPlugin
@@ -63,7 +68,21 @@ target_sources(FIStemPlugin
         Source/PluginEditor.h
         Source/HostIntegrationPolicy.h
         Source/SelfFileDragGuard.h
+        Source/LoopRegions.h
+        Source/SourceLabel.h
+        Source/StemLabLookAndFeel.cpp
+        Source/StemLabLookAndFeel.h
+        Source/StemLabPaths.cpp
+        Source/StemLabPaths.h
+        Source/StemLabTheme.h
+        Source/StemLabWidgets.cpp
+        Source/StemLabWidgets.h
+        Source/WaveformAnalysis.h
+        Source/WaveformCache.cpp
+        Source/WaveformCache.h
         Source/WaveformGrid.h
+        Source/LinuxSystemCapture.cpp
+        Source/LinuxSystemCapture.h
 )
 
 include(CTest)
@@ -83,6 +102,23 @@ if (BUILD_TESTING)
                                                         juce::juce_audio_formats
                                                         juce::juce_gui_extra)
     add_test(NAME FIStemHostCaptureTests COMMAND FIStemHostCaptureTests)
+
+    # Pins the theme's contrast guarantees, and by compiling the
+    # look-and-feel proves the drawing code builds independently of the
+    # processor.
+    add_executable(FIStemThemeTests Tests/ThemeTests.cpp Source/StemLabLookAndFeel.cpp
+                   Source/StemLabTheme.h Source/StemLabLookAndFeel.h)
+    target_include_directories(FIStemThemeTests PRIVATE Source
+                               "${CMAKE_CURRENT_BINARY_DIR}/FIStemPlugin_artefacts/JuceLibraryCode"
+                               "${CMAKE_CURRENT_BINARY_DIR}/juce_binarydata_FIStemAssets/JuceLibraryCode")
+    target_compile_features(FIStemThemeTests PRIVATE cxx_std_20)
+    # gui_basics, not gui_extra: the look-and-feel needs LookAndFeel_V4 and
+    # nothing from the browser module, which would drag in GTK on Linux.
+    target_compile_definitions(FIStemThemeTests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0
+                                                        JUCE_STANDALONE_APPLICATION=1)
+    target_link_libraries(FIStemThemeTests PRIVATE FIStemAssets juce::juce_gui_basics
+                                                   juce::juce_graphics)
+    add_test(NAME FIStemThemeTests COMMAND FIStemThemeTests)
 endif()
 
 target_compile_definitions(FIStemPlugin
@@ -109,6 +145,42 @@ if (WIN32)
         PRIVATE
             ole32
             uuid
+    )
+elseif (UNIX AND NOT APPLE)
+    # JUCE already propagates X11/freetype/ALSA through its own targets. What
+    # it does not add is the dynamic loader, which juce_audio_devices needs to
+    # pick up JACK at runtime, and which LinuxSystemCapture needs to resolve
+    # libpulse, or the thread library on some toolchains.
+    find_package(Threads REQUIRED)
+
+    target_link_libraries(FIStemPlugin
+        PRIVATE
+            Threads::Threads
+            ${CMAKE_DL_LIBS}
+    )
+
+    # The PulseAudio client library is dlopen'd at runtime rather than linked,
+    # so it is not a load-time dependency of the plugin - but the headers are
+    # still needed to build against the real ABI instead of hand-copied
+    # declarations. Say so here rather than letting the compiler report a
+    # missing include from inside LinuxSystemCapture.cpp.
+    include(CheckIncludeFile)
+    check_include_file("pulse/simple.h" STEMLAB_HAVE_PULSE_HEADERS)
+
+    if (NOT STEMLAB_HAVE_PULSE_HEADERS)
+        message(FATAL_ERROR
+            "pulse/simple.h was not found. System-audio capture on Linux needs "
+            "the PulseAudio client headers at build time (libpulse-dev on "
+            "Debian/Ubuntu, libpulse-devel on Fedora, libpulse on Arch). The "
+            "library itself is loaded at runtime, so it is not linked here.")
+    endif()
+
+    # JACK is loaded with dlopen, so enabling it costs nothing at link time and
+    # gives Standalone users on PipeWire/JACK a working device.
+    target_compile_definitions(FIStemPlugin
+        PUBLIC
+            JUCE_JACK=1
+            JUCE_ALSA=1
     )
 endif()
 

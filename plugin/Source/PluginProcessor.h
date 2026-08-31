@@ -1,8 +1,11 @@
 #pragma once
 
 #include <JuceHeader.h>
+
+#include "WaveformCache.h"
 #include <array>
 #include <atomic>
+#include <deque>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -113,11 +116,98 @@ public:
         tempoDouble = 2
     };
 
+    /*
+        Which host the interface is talking to. This backend knows two: a
+        standalone window and Ableton Live. Our editor also had a REAPER
+        case; there is no REAPER support here to attach it to, so it is not
+        in the enum and its branches come out rather than sitting unreachable.
+    */
+    /*
+        Adapters. Each of these is our interface asking for something this
+        backend already keeps, under a name it does not use. Nothing here is
+        new state except the waveform cache, which is a drawing cache rather
+        than anything the audio path touches.
+    */
+    void transportTogglePlay();
+    void transportSeekNormalised(double normalisedPosition);
+    bool isTransportPlaying() const noexcept { return isStandalonePlaying(); }
+    double getTransportPositionSeconds() const noexcept { return getPreviewPositionSeconds(); }
+    double getTransportLengthSeconds() const noexcept { return getPreviewLengthSeconds(); }
+
+    double getManualGridBpm() const noexcept { return manualGridBpm.load(); }
+    /*  The grid numbers a lane needs to draw, and nothing else: no beat or
+        downbeat vectors, so no state lock, because this runs once per lane
+        per frame. gridOff reports bpm 0, which is how a lane is told there
+        is no grid to draw - getWaveformGridInfo cannot say that, since the
+        MIDI and export paths that call it need a tempo either way. */
+    StemLabGridInfo getWaveformGridScalars() const;
+    juce::Range<double> getWaveformViewRange(double totalLengthSeconds) const;
+
+    bool hasCompletedStemFile(int index) const
+    {
+        return getCompletedStemFile(index).existsAsFile();
+    }
+
+    juce::File getReadyStemFile(int index) const { return getCompletedStemFile(index); }
+    juce::File getStemDragFile(const juce::File& source, const juce::String& selectionId);
+    bool isFileFromCurrentJob(const juce::File& file) const;
+
+    double getMainJobDurationSeconds() const noexcept { return getEngineElapsedSeconds(); }
+    bool wasLastJobRefined() const noexcept { return lastJobRefinement.load(); }
+
+    juce::String getActionStatus() const { return getStatus(); }
+    int getActionStatusRevision() const noexcept { return statusRevision.load(); }
+
+    bool isBackgroundWorkRunning() const noexcept
+    {
+        return isEngineRunning() || isRecursiveEngineRunning();
+    }
+
+    void cancelSeparation() { cancelRunningJob(); }
+    bool usesLocalFileWorkflow() const noexcept { return !isAbletonHost(); }
+
+    /*  How many transcribed notes a lane has, without copying them. The
+        waveform overlay reads this per lane per tick to decide whether its
+        cached notes are still current; getMidiInfo returns the whole struct
+        by value, note vector included, which is far too much for that. */
+    size_t getMidiNoteCount(const juce::String& id) const;
+
+    StemLabWaveformCache& getWaveformCache() noexcept { return waveformProfiles; }
+
+    enum HostIntegration
+    {
+        hostIntegrationNone = 0,
+        hostIntegrationAbletonLive = 1,
+        /*  Never returned by this backend, which has no REAPER support. It
+            stays in the enum so the interface's switches over host remain
+            exhaustive; the REAPER actions themselves are gone. */
+        hostIntegrationReaper = 2
+    };
+
+    HostIntegration getHostIntegration() const noexcept
+    {
+        return isAbletonHost() ? hostIntegrationAbletonLive : hostIntegrationNone;
+    }
+
+    /** Whether this build can record the machine's own output. */
+    static bool isSystemAudioCaptureSupported() noexcept
+    {
+#if JUCE_WINDOWS || JUCE_LINUX
+        return true;
+#else
+        return false;
+#endif
+    }
+
     enum WaveformGridMode
     {
         gridHost = 0,
         gridSource = 1,
-        gridManual = 2
+        gridManual = 2,
+        /*  No grid. Source mode falls back to 120 BPM when nothing has been
+            analysed, which draws a confident bar grid at an invented tempo;
+            this is the way to say "don't". */
+        gridOff = 3
     };
 
     StemLabAudioProcessor();
@@ -238,8 +328,22 @@ public:
     double getEngineEstimatedRemainingSeconds() const noexcept;
     void refreshEngineProgressFromDisk();
 
+    enum StatusSeverity
+    {
+        statusNeutral = 0,
+        statusSuccess = 1,
+        statusFailure = 2
+    };
+
+    /** How the status line should read, not just what it says. */
+    StatusSeverity getStatusSeverity() const noexcept { return statusSeverity.load(); }
+
     juce::String getStatus() const;
     juce::String getEngineLog() const;
+
+    /** Whether getEngineLog() would return anything, without paying for the
+        join - the editor asks this every time it builds the settings menu. */
+    bool hasEngineLog() const;
     juce::File getLastJobDirectory() const;
 
     /** Compact key/BPM text for the currently loaded original source. */
@@ -281,6 +385,12 @@ public:
     /** Right-click export selection: solo this stem; right-click the same solo again to restore the previous export selection. */
     void soloStemForExport(int index);
     void soloRecursiveStemForExport(const juce::String& itemId);
+
+    /*  Which lane, if any, export solo is currently narrowed to. The two
+        calls above toggle, so a menu that offers them has to be able to say
+        which way the next click will go. */
+    bool isStemSoloedForExport(int index) const;
+    bool isRecursiveStemSoloedForExport(const juce::String& itemId) const;
 
     bool launchStemMidiConversion(int stemIndex);
     bool launchRecursiveMidiConversion(const juce::String& itemId);
@@ -341,15 +451,40 @@ public:
     juce::String getSeparatorEngineId() const;
     juce::String getSeparatorEngineDisplayName() const;
 
+    /** The same engine named for two different widths. */
+    juce::String getSeparatorEngineMenuName(int index) const;
+    juce::String getSeparatorEngineShortName(int index) const;
+
     static constexpr int separatorEngineCount = 3;
 
     void setStemEnabled(int index, bool enabled);
     bool isStemEnabled(int index) const;
 
     void setWaveformColourIndex(int index);
+    /*
+        One zoom for every lane, rather than a window per waveform component.
+
+        Zooming a single lane on its own made the six lanes disagree about
+        which seconds they were showing, which is exactly what a stack of
+        lanes exists to let you compare. 1.0 is the whole file; above that
+        the window follows the playhead. It lives on the processor because
+        it has to survive an editor being closed and reopened, and because
+        the header slider and the lanes are not in the same component tree.
+    */
+    double getWaveformZoom() const noexcept { return waveformZoom.load(); }
+    void setWaveformZoom(double zoom);
+
+    static constexpr double minWaveformZoom = 1.0;
+    static constexpr double maxWaveformZoom = 16.0;
+
     int getWaveformColourIndex() const noexcept { return waveformColourIndex.load(); }
 
-    static constexpr int waveformColourCount = 7;
+    /*  Upstream listed seven: one spectral mode and six flat colours. This
+        build draws a different five (see stemlab::theme::waveform), sharing
+        the same persisted slot, so the clamp has to be five - at seven, an
+        index restored from an upstream session stayed at 5 or 6, drew as the
+        last palette, and left the menu with nothing ticked. */
+    static constexpr int waveformColourCount = 5;
 
     static juce::String getStemName(int index);
     static constexpr int stemCount = 6;
@@ -406,6 +541,19 @@ private:
     std::atomic<bool> capturing{false};
     std::atomic<int> standaloneRecordingMode{recordingNone};
     std::atomic<juce::int64> capturedSamples{0};
+
+    /*  The rate the system capture opened its device at, which need not be
+        the rate the host prepared this plugin at. Written by the capture
+        thread before it reports any samples, read by getCapturedSeconds. */
+    std::atomic<double> systemCaptureSampleRate{0.0};
+
+    /*  Samples the threaded writer refused because its FIFO was full.
+        ThreadedWriter::write does not block - it returns false and discards
+        the block - so without this counter a disk hiccup produced a
+        time-compressed recording that still reported success, and the
+        duration readout hid the gap because dropped blocks were counted as
+        written. Non-zero at stop means the file is short by this much. */
+    std::atomic<juce::int64> droppedCaptureSamples{0};
     std::atomic<double> captureStartPpq{-1.0};
     std::atomic<double> lastKnownHostPpq{0.0};
     std::atomic<bool> lastHostPlaying{false};
@@ -447,6 +595,10 @@ private:
     std::atomic<bool> beatThisEnabled{false};
     std::atomic<int> sourceAnalysisMode{analysisFast};
     std::atomic<int> tempoInterpretation{tempoDetected};
+    std::atomic<StatusSeverity> statusSeverity{statusNeutral};
+    std::atomic<int> statusRevision{0};
+    std::atomic<bool> lastJobRefinement{false};
+    std::atomic<double> waveformZoom{1.0};
     std::atomic<int> waveformGridMode{gridSource};
     std::atomic<double> manualGridBpm{120.0};
     std::atomic<int> manualGridNumerator{4};
@@ -469,7 +621,14 @@ private:
 
     juce::String engineCommand{"stemlab-plugin-job"};
     juce::String status{"Ready"};
-    juce::String engineLog;
+    /*  Chunks in arrival order rather than one juce::String: appending to a
+        50 KB String re-measured it, reallocated it to an exact fit and
+        copied it on every line, and the character-count trim walked the
+        whole UTF-8 buffer once the cap was reached. Only getEngineLog()
+        pays for the join. Guarded by stateLock; engineLogBytes tracks the
+        UTF-8 size the trim budget is spent against. */
+    std::deque<juce::String> engineLogChunks;
+    size_t engineLogBytes = 0;
 
     std::array<std::atomic<bool>, stemCount> stemEnabled;
     std::atomic<bool> refinementEnabled{true};
@@ -517,6 +676,9 @@ private:
     std::atomic<double> previewLoopEnd{0.0};
 
     juce::AudioFormatManager previewFormats;
+
+    // Declared after the manager it borrows, so it outlives nothing it needs.
+    StemLabWaveformCache waveformProfiles{previewFormats};
     std::unique_ptr<juce::AudioFormatReaderSource> previewReaderSource;
     juce::AudioTransportSource previewTransport;
     juce::AudioSourcePlayer previewPlayer;

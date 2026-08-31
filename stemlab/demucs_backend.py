@@ -12,7 +12,55 @@ from typing import Callable
 from .audio import STEM_NAMES
 from .device import resolve_torch_device
 from .pretrained import _normalise_input_for_backend
+from .resample import rate_and_frames, restore_folder_sample_rate
 from .runtime import CancellationToken, run_progress_process
+
+# Demucs is never told a rate. separate.py loads with model.samplerate and
+# saves with it, and every htdemucs/hdemucs variant sets that to 44100, so a
+# 48 kHz session gets 44.1 kHz stems back unless something puts them right.
+DEMUCS_MODEL_SAMPLE_RATE = 44100
+
+
+def _warn_if_not_float(stems: list[Path], log: Callable[[str], None]) -> None:
+    """Say so if --float32 did not take, rather than leaving it to be heard.
+
+    Reported, never raised. A 16 bit stem is lower fidelity, not wrong - it
+    plays at the right pitch, length and level - so failing a finished
+    separation over it would cost the user more than the defect does. What
+    it would mean is that this torchaudio cannot write PCM_F, which is worth
+    knowing before the stems are gain-staged rather than after.
+    """
+    import soundfile as sf
+
+    for path in stems:
+        try:
+            subtype = sf.info(str(path)).subtype
+        except Exception:
+            continue
+
+        if subtype != "FLOAT":
+            log(
+                f"Demucs wrote {path.name} as {subtype}, not 32-bit float, "
+                "despite --float32. The stems are usable but carry a "
+                "quantisation floor the other engines do not."
+            )
+
+
+def _work_directory(output_dir: Path) -> tempfile.TemporaryDirectory:
+    """Open the scratch directory on the filesystem the stems land on.
+
+    Demucs writes six full-length stems into it and they are then put where
+    the job wants them. Beside the destination that is a rename; under the
+    system temp root, which is routinely a different filesystem, it is six
+    whole-file copies. A parent that will not take the directory - read-only,
+    or not ours to write - still has to yield a working job, so the temp root
+    remains the fallback.
+    """
+    try:
+        return tempfile.TemporaryDirectory(prefix="stemlab_demucs_input_", dir=output_dir.parent)
+    except OSError:
+        return tempfile.TemporaryDirectory(prefix="stemlab_demucs_input_")
+
 
 DEFAULT_DEMUCS_MODEL = "htdemucs_6s"
 PACKAGED_DEMUCS_SIGNATURE = "5c90dfd2"
@@ -56,7 +104,7 @@ class DemucsBackend:
         input_path: str | Path,
         output_dir: str | Path,
     ) -> list[Path]:
-        """Run Demucs, then copy the six stems into a flat ``output_dir``."""
+        """Run Demucs, then move the six stems into a flat ``output_dir``."""
         input_path = Path(input_path).resolve()
         output_dir = Path(output_dir).resolve()
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -81,7 +129,7 @@ class DemucsBackend:
                 "Run: python -m pip install -e ."
             )
 
-        with tempfile.TemporaryDirectory(prefix="stemlab_demucs_input_") as td:
+        with _work_directory(output_dir) as td:
             staging = Path(td) / "input"
             staging.mkdir(parents=True, exist_ok=True)
             staged = _normalise_input_for_backend(
@@ -90,6 +138,14 @@ class DemucsBackend:
                 log=self._log,
                 cancellation=self.cancellation,
             )
+            try:
+                source_rate, source_frames = rate_and_frames(staged)
+            except Exception as exc:
+                # Unreadable header: nothing to conform to, and demucs is
+                # about to give a clearer error than this could.
+                self._log(f"Could not read the input's sample rate: {exc}")
+                source_rate, source_frames = DEMUCS_MODEL_SAMPLE_RATE, None
+
             raw_output = Path(td) / "demucs_output"
             model_name = self.model
             packaged_repo = os.environ.get("STEMLAB_DEMUCS_MODEL_REPO")
@@ -113,6 +169,16 @@ class DemucsBackend:
                 *repo_args,
                 "--device",
                 device,
+                # Without this demucs writes 16 bit (separate.py defaults
+                # bits_per_sample to 16), while the RoFormer path publishes
+                # 32 bit float. A stem is not a master - it gets gain-staged,
+                # often pushed well up - and a -101 dBFS quantisation floor
+                # rides up with it. Costs 2x the bytes.
+                #
+                # This does NOT disable demucs' prevent_clip: that runs before
+                # the format branch whatever the bit depth, and the CLI
+                # exposes only rescale and clamp, never none.
+                "--float32",
                 "--out",
                 str(raw_output),
                 str(staged),
@@ -135,7 +201,7 @@ class DemucsBackend:
             if exit_code != 0:
                 raise RuntimeError(f"Demucs failed with exit code {exit_code}")
 
-            copied: list[Path] = []
+            placed: list[Path] = []
             for stem in STEM_NAMES:
                 candidates = sorted(
                     raw_output.rglob(f"{stem}.wav"),
@@ -148,9 +214,24 @@ class DemucsBackend:
                 if not candidates:
                     raise RuntimeError(f"Demucs finished but did not produce the {stem} stem.")
                 destination = output_dir / f"{stem}.wav"
-                shutil.copy2(candidates[0], destination)
-                copied.append(destination)
+                try:
+                    # Nothing reads the stem from the scratch directory once
+                    # it is here, so the file moves rather than being written
+                    # a second time.
+                    candidates[0].replace(destination)
+                except OSError:
+                    # A rename cannot cross a filesystem, which is what the
+                    # scratch directory falls back to when it cannot sit
+                    # beside the output.
+                    shutil.copy2(candidates[0], destination)
+                placed.append(destination)
+
+            if source_rate != DEMUCS_MODEL_SAMPLE_RATE:
+                self._log(f"Returning stems to {source_rate} Hz...")
+                restore_folder_sample_rate(output_dir, source_rate, source_frames, self._log)
+
+            _warn_if_not_float(placed, self._log)
 
             self._progress(100.0)
-            self._log("Demucs separation complete: " + ", ".join(path.name for path in copied))
-            return copied
+            self._log("Demucs separation complete: " + ", ".join(path.name for path in placed))
+            return placed

@@ -1,9 +1,11 @@
 #include "PluginProcessor.h"
+#include "WaveformGrid.h"
 #include "PluginEditor.h"
 #include "WaveformGrid.h"
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 #include <functional>
 
 #if defined(JucePlugin_Build_Standalone) && JucePlugin_Build_Standalone
@@ -18,14 +20,127 @@
 #include <wrl/client.h>
 #endif
 
+#if JUCE_LINUX
+#include "LinuxSystemCapture.h"
+#endif
+
 namespace
 {
+/*
+    Splits a child process's output into lines BEFORE decoding UTF-8.
+
+    Each 4 KB read was converted to a String on its own, so a multibyte
+    character straddling a read boundary decoded as replacement garbage on
+    both sides of the split. Holding the undecoded bytes until a newline
+    arrives removes the boundary entirely.
+*/
+struct Utf8LineBuffer
+{
+    std::vector<char> pending;
+
+    /*  A carriage-return progress bar carries no newline at all, so nothing
+        below can retire its bytes: pip and tqdm redrawing a model download
+        grew this buffer for the length of the download and then emitted the
+        whole thing as one line. One screenful of redraws is the entire
+        useful history of a bar.
+    */
+    static constexpr size_t maxPendingBytes = 8192;
+
+    template <typename Fn>
+    void feed(const char* bytes, int count, Fn&& onLine)
+    {
+        // Only the bytes that just arrived can complete a line, and the
+        // reader feeds a byte at a time: rescanning from the front would
+        // make a long run without a newline - a progress bar redrawing over
+        // carriage returns - cost time in the square of its length.
+        const auto scanFrom = pending.size();
+
+        pending.insert(pending.end(), bytes, bytes + count);
+
+        size_t start = 0;
+
+        for (size_t i = scanFrom; i < pending.size(); ++i)
+        {
+            if (pending[i] != '\n')
+                continue;
+
+            const auto line =
+                juce::String::fromUTF8(pending.data() + start, static_cast<int>(i - start))
+                    .trimEnd();
+
+            if (line.isNotEmpty())
+                onLine(line);
+
+            start = i + 1;
+        }
+
+        pending.erase(pending.begin(), pending.begin() + static_cast<long>(start));
+
+        if (pending.size() > maxPendingBytes)
+        {
+            // The tail after the last carriage return is the bar's current
+            // frame; everything before it has already been drawn over. '\r'
+            // is ASCII, so cutting there can never split a UTF-8 sequence.
+            const auto lastReturn = std::find(pending.rbegin(), pending.rend(), '\r');
+
+            if (lastReturn != pending.rend())
+            {
+                pending.erase(pending.begin(), lastReturn.base());
+            }
+            else
+            {
+                // Not a progress bar, just a process emitting a line longer
+                // than the budget: give up what is there rather than hold it.
+                const auto line =
+                    juce::String::fromUTF8(pending.data(), static_cast<int>(pending.size()))
+                        .trimEnd();
+
+                pending.clear();
+
+                if (line.isNotEmpty())
+                    onLine(line);
+            }
+        }
+
+        // The next feed() scans from pending.size() as it stands now, so any
+        // truncation above must leave the buffer, not an old offset, as the
+        // single source of where scanning resumes.
+    }
+
+    template <typename Fn>
+    void flush(Fn&& onLine)
+    {
+        if (pending.empty())
+            return;
+
+        const auto line =
+            juce::String::fromUTF8(pending.data(), static_cast<int>(pending.size())).trim();
+
+        pending.clear();
+
+        if (line.isNotEmpty())
+            onLine(line);
+    }
+};
+
 juce::String timestampForFilename()
 {
     return juce::Time::getCurrentTime().formatted("%Y%m%d_%H%M%S");
 }
 
 double nowMs() { return juce::Time::getMillisecondCounterHiRes(); }
+
+/*  How much audio the disk writer refused, in the terms the user cares about.
+    Reported at stop rather than logged when it happens: the count is raised on
+    the audio thread, where nothing may allocate or format text.
+*/
+juce::String describeDroppedCapture(juce::int64 samples, double sampleRate)
+{
+    if (sampleRate > 0.0)
+        return juce::String(static_cast<double>(samples) / sampleRate, 2) + " s";
+
+    return juce::String(samples) + " samples";
+}
 
 juce::String utf8ToHex(const juce::String& text)
 {
@@ -208,24 +323,25 @@ public:
             return;
         }
 
-        std::array<char, 4096> buffer{};
-        juce::String pendingOutput;
+        /*
+            One byte per read, not a bufferful.
 
-        auto consumeLines = [&owner = owner, &pendingOutput]
-        {
-            while (true)
-            {
-                const auto newline = pendingOutput.indexOfChar('\n');
-                if (newline < 0)
-                    break;
+            juce::ChildProcess::readProcessOutput does not return what is
+            available - it fills the whole buffer before it returns. On POSIX
+            that is a plain fread of the requested size; on Windows it is a
+            PeekNamedPipe/ReadFile loop with 1 ms sleeps until the count is
+            met. Asking for 4 KB therefore blocked until the engine had
+            produced 4 KB, so a protocol of short progress lines reached the
+            UI in bursts minutes apart instead of as it was written.
 
-                auto line = pendingOutput.substring(0, newline).trimEnd();
-                pendingOutput = pendingOutput.substring(newline + 1);
+            Asking for one byte returns as soon as one exists, and the line
+            buffer reassembles them.
+        */
+        char byte = 0;
+        Utf8LineBuffer lines;
 
-                if (line.isNotEmpty())
-                    owner.handleEngineOutputLine(line);
-            }
-        };
+        auto onLine = [&owner = owner](const juce::String& line)
+        { owner.handleEngineOutputLine(line); };
 
         while (process->isRunning())
         {
@@ -235,14 +351,16 @@ public:
             if (cancelRequested.load() && nowMs() - cancelStartedMs.load() > 2500.0)
                 process->kill();
 
-            const auto bytes =
-                process->readProcessOutput(buffer.data(), static_cast<int>(buffer.size() - 1));
+            const auto bytes = process->readProcessOutput(&byte, 1);
 
             if (bytes > 0)
             {
-                buffer[static_cast<size_t>(bytes)] = '\0';
-                pendingOutput += juce::String::fromUTF8(buffer.data(), bytes);
-                consumeLines();
+                lines.feed(&byte, bytes, onLine);
+
+                // More may already be waiting: only an empty pipe is worth
+                // sleeping on, and sleeping per byte would be far slower
+                // than the bufferful this replaces.
+                continue;
             }
 
             wait(35);
@@ -250,19 +368,15 @@ public:
 
         while (true)
         {
-            const auto bytes =
-                process->readProcessOutput(buffer.data(), static_cast<int>(buffer.size() - 1));
+            const auto bytes = process->readProcessOutput(&byte, 1);
 
             if (bytes <= 0)
                 break;
 
-            buffer[static_cast<size_t>(bytes)] = '\0';
-            pendingOutput += juce::String::fromUTF8(buffer.data(), bytes);
-            consumeLines();
+            lines.feed(&byte, bytes, onLine);
         }
 
-        if (pendingOutput.trim().isNotEmpty())
-            owner.handleEngineOutputLine(pendingOutput.trim());
+        lines.flush(onLine);
 
         const auto exitCode = process->getExitCode();
         process.reset();
@@ -392,24 +506,25 @@ public:
             return;
         }
 
-        std::array<char, 4096> buffer{};
-        juce::String pendingOutput;
+        /*
+            One byte per read, not a bufferful.
 
-        auto consumeLines = [&owner = owner, &pendingOutput]
-        {
-            while (true)
-            {
-                const auto newline = pendingOutput.indexOfChar('\n');
-                if (newline < 0)
-                    break;
+            juce::ChildProcess::readProcessOutput does not return what is
+            available - it fills the whole buffer before it returns. On POSIX
+            that is a plain fread of the requested size; on Windows it is a
+            PeekNamedPipe/ReadFile loop with 1 ms sleeps until the count is
+            met. Asking for 4 KB therefore blocked until the engine had
+            produced 4 KB, so a protocol of short progress lines reached the
+            UI in bursts minutes apart instead of as it was written.
 
-                auto line = pendingOutput.substring(0, newline).trimEnd();
-                pendingOutput = pendingOutput.substring(newline + 1);
+            Asking for one byte returns as soon as one exists, and the line
+            buffer reassembles them.
+        */
+        char byte = 0;
+        Utf8LineBuffer lines;
 
-                if (line.isNotEmpty())
-                    owner.handleEngineOutputLine(line);
-            }
-        };
+        auto onLine = [&owner = owner](const juce::String& line)
+        { owner.handleEngineOutputLine(line); };
 
         while (process->isRunning())
         {
@@ -419,14 +534,16 @@ public:
             if (cancelRequested.load() && nowMs() - cancelStartedMs.load() > 2500.0)
                 process->kill();
 
-            const auto bytes =
-                process->readProcessOutput(buffer.data(), static_cast<int>(buffer.size() - 1));
+            const auto bytes = process->readProcessOutput(&byte, 1);
 
             if (bytes > 0)
             {
-                buffer[static_cast<size_t>(bytes)] = '\0';
-                pendingOutput += juce::String::fromUTF8(buffer.data(), bytes);
-                consumeLines();
+                lines.feed(&byte, bytes, onLine);
+
+                // More may already be waiting: only an empty pipe is worth
+                // sleeping on, and sleeping per byte would be far slower
+                // than the bufferful this replaces.
+                continue;
             }
 
             wait(35);
@@ -434,19 +551,15 @@ public:
 
         while (true)
         {
-            const auto bytes =
-                process->readProcessOutput(buffer.data(), static_cast<int>(buffer.size() - 1));
+            const auto bytes = process->readProcessOutput(&byte, 1);
 
             if (bytes <= 0)
                 break;
 
-            buffer[static_cast<size_t>(bytes)] = '\0';
-            pendingOutput += juce::String::fromUTF8(buffer.data(), bytes);
-            consumeLines();
+            lines.feed(&byte, bytes, onLine);
         }
 
-        if (pendingOutput.trim().isNotEmpty())
-            owner.handleEngineOutputLine(pendingOutput.trim());
+        lines.flush(onLine);
 
         const auto exitCode = process->getExitCode();
         process.reset();
@@ -828,12 +941,16 @@ public:
             return;
         }
 
+        // Two seconds of margin at whatever rate the endpoint runs: once the
+        // FIFO is full, write() discards rather than waits.
         auto writer = std::make_unique<juce::AudioFormatWriter::ThreadedWriter>(
-            formatWriter.release(), owner.diskWriterThread, 65536);
+            formatWriter.release(), owner.diskWriterThread,
+            juce::jmax(65536, static_cast<int>(sampleRate * 2.0)));
 
         owner.currentSampleRate = sampleRate;
         owner.currentInputChannels = outputChannels;
         owner.capturedSamples.store(0);
+        owner.droppedCaptureSamples.store(0);
 
         hr = audioClient->Start();
 
@@ -957,9 +1074,15 @@ public:
                     }
                 }
 
-                writer->write(converted.getArrayOfReadPointers(), static_cast<int>(frames));
-
-                owner.capturedSamples.fetch_add(static_cast<juce::int64>(frames));
+                // ThreadedWriter::write returns false and DISCARDS the block
+                // when its FIFO is full. Waiting it out here is not an option
+                // - the endpoint buffer is still held by GetBuffer and would
+                // overrun - so the loss is counted and reported at stop
+                // instead of passing for a clean recording.
+                if (writer->write(converted.getArrayOfReadPointers(), static_cast<int>(frames)))
+                    owner.capturedSamples.fetch_add(static_cast<juce::int64>(frames));
+                else
+                    owner.droppedCaptureSamples.fetch_add(static_cast<juce::int64>(frames));
 
                 captureClient->ReleaseBuffer(frames);
 
@@ -1206,9 +1329,17 @@ void StemLabAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
     {
         if (auto* writer = activeWriter.load(std::memory_order_acquire))
         {
-            writer->write(buffer.getArrayOfReadPointers(), buffer.getNumSamples());
+            const auto numSamples = buffer.getNumSamples();
 
-            capturedSamples.fetch_add(buffer.getNumSamples());
+            // ThreadedWriter::write never blocks: a full FIFO returns false
+            // and DISCARDS the block. Counting a discarded block as captured
+            // is what turned a disk hiccup into a silently time-compressed
+            // recording that still read as clean, so the two outcomes are
+            // counted apart and the stop path reports the loss.
+            if (writer->write(buffer.getArrayOfReadPointers(), numSamples))
+                capturedSamples.fetch_add(numSamples);
+            else
+                droppedCaptureSamples.fetch_add(numSamples);
         }
     }
 
@@ -1428,6 +1559,7 @@ bool StemLabAudioProcessor::setInputAudioFile(const juce::File& file, double sta
         // may be perfectly separable even when JUCE has no source-preview
         // decoder for that specific format.
         capturedSamples.store(0);
+    droppedCaptureSamples.store(0);
         inputDurationSeconds.store(0.0);
 
         previewTransport.stop();
@@ -1441,8 +1573,12 @@ bool StemLabAudioProcessor::setInputAudioFile(const juce::File& file, double sta
     {
         const juce::ScopedLock lock(stateLock);
         captureFile = file;
-        lastJobDirectory = {};
-        engineLog.clear();
+        // juce::File() rather than {}: GCC finds the brace-initialiser
+        // ambiguous across File's constructors, which is what stopped this
+        // file compiling on Linux.
+        lastJobDirectory = juce::File();
+        engineLogChunks.clear();
+        engineLogBytes = 0;
 
         inputSourceLabel = sourceLabel.isNotEmpty() ? sourceLabel : file.getFileName();
     }
@@ -1887,7 +2023,7 @@ bool StemLabAudioProcessor::clearAnalysisCache()
 void StemLabAudioProcessor::setWaveformGridMode(int mode) noexcept
 {
     waveformGridMode.store(
-        juce::jlimit(static_cast<int>(gridHost), static_cast<int>(gridManual), mode));
+        juce::jlimit(static_cast<int>(gridHost), static_cast<int>(gridOff), mode));
     sendChangeMessage();
 }
 
@@ -1899,6 +2035,164 @@ void StemLabAudioProcessor::setManualGrid(double bpm, int numerator, int denomin
     manualGridDenominator.store(juce::jlimit(1, 32, denominator));
     manualGridBarOne.store(juce::jmax(0.0, barOne));
     sendChangeMessage();
+}
+
+void StemLabAudioProcessor::transportTogglePlay()
+{
+    /*
+        There is one preview player here, and it holds either the source
+        (previewStemIndex -1), a root stem (0..stemCount-1), or an adaptive
+        child (-3, named by getPreviewRecursiveId). The transport drives that
+        player, so it toggles whatever is loaded rather than always reaching
+        for the source - forcing the source would throw away the lane you had
+        just auditioned every time you pressed play, and toggleStandalonePlayback
+        below does exactly that for any index other than -1.
+    */
+    const bool holdingALane =
+        previewStemIndex.load() >= 0 || getPreviewRecursiveId().isNotEmpty();
+
+    if (previewTransport.isPlaying())
+    {
+        previewTransport.stop();
+        setStatus(holdingALane ? "Stem paused" : "Source paused");
+        sendChangeMessage();
+        return;
+    }
+
+    if (holdingALane && previewTransport.getLengthInSeconds() > 0.0)
+    {
+        if (previewTransport.getCurrentPosition() >= previewTransport.getLengthInSeconds() - 0.01)
+            previewTransport.setPosition(0.0);
+
+        previewTransport.start();
+        setStatus("Playing stem");
+        sendChangeMessage();
+        return;
+    }
+
+    toggleStandalonePlayback();
+}
+
+void StemLabAudioProcessor::transportSeekNormalised(double normalisedPosition)
+{
+    /*
+        Seek whatever the shared player is holding. An adaptive child is
+        previewed by id, with previewStemIndex set to -3 rather than to any
+        lane's index, so clamping that index up to zero sent every click on a
+        child lane's waveform to the first root stem instead.
+    */
+    const auto position = juce::jlimit(0.0, 1.0, normalisedPosition);
+    const auto recursiveId = getPreviewRecursiveId();
+
+    if (recursiveId.isNotEmpty())
+    {
+        seekRecursiveStem(recursiveId, position);
+        return;
+    }
+
+    const auto index = getPreviewStemIndex();
+
+    if (index >= 0)
+    {
+        seekCompletedStem(index, position);
+        return;
+    }
+
+    // The source, which no stem index describes.
+    if (previewTransport.getLengthInSeconds() > 0.0)
+    {
+        previewTransport.setPosition(position * previewTransport.getLengthInSeconds());
+        sendChangeMessage();
+    }
+}
+
+juce::Range<double> StemLabAudioProcessor::getWaveformViewRange(double totalLengthSeconds) const
+{
+    const auto length = getTransportLengthSeconds();
+    const auto playhead = length > 0.0 ? getTransportPositionSeconds() / length : 0.0;
+    const auto window =
+        stemlab::waveform::visibleWindow(totalLengthSeconds, waveformZoom.load(), playhead);
+
+    return {window.start, window.end};
+}
+
+juce::File StemLabAudioProcessor::getStemDragFile(const juce::File& source,
+                                                  const juce::String& selectionId)
+{
+    // A selection means the drag carries that range; without one it carries
+    // the stem itself, and there is nothing to write.
+    const auto range = getStemSelectionRange(selectionId);
+
+    if (!range.active)
+        return source;
+
+    const auto folder = getLastJobDirectory().getChildFile("selected_regions");
+    folder.createDirectory();
+
+    const auto safeName = selectionId.replace("/", "_").replace("\\", "_");
+
+    return exportSelectedRegion(source, folder.getChildFile(safeName + "_selection.wav"),
+                                selectionId);
+}
+
+bool StemLabAudioProcessor::isFileFromCurrentJob(const juce::File& file) const
+{
+    const auto job = getLastJobDirectory();
+
+    return job.isDirectory() && file.isAChildOf(job);
+}
+
+void StemLabAudioProcessor::setWaveformZoom(double zoom)
+{
+    if (!std::isfinite(zoom))
+        return;
+
+    const auto clamped = juce::jlimit(minWaveformZoom, maxWaveformZoom, zoom);
+
+    if (std::abs(waveformZoom.load() - clamped) < 1.0e-6)
+        return;
+
+    waveformZoom.store(clamped);
+    sendChangeMessage();
+}
+
+StemLabGridInfo StemLabAudioProcessor::getWaveformGridScalars() const
+{
+    StemLabGridInfo info;
+    info.mode = waveformGridMode.load();
+    info.captureStartPpq = juce::jmax(0.0, captureStartPpq.load());
+
+    if (info.mode == gridOff)
+    {
+        info.bpm = 0.0;
+        return info;
+    }
+
+    if (info.mode == gridHost)
+    {
+        info.bpm = lastHostBpm.load();
+        info.numerator = lastHostNumerator.load();
+        info.denominator = lastHostDenominator.load();
+        const auto barLength = info.numerator * 4.0 / juce::jmax(1, info.denominator);
+        const auto nextBarPpq = std::ceil(info.captureStartPpq / barLength) * barLength;
+        info.barOne = (nextBarPpq - info.captureStartPpq) * 60.0 / info.bpm;
+    }
+    else if (info.mode == gridManual)
+    {
+        info.bpm = manualGridBpm.load();
+        info.numerator = manualGridNumerator.load();
+        info.denominator = manualGridDenominator.load();
+        info.barOne = manualGridBarOne.load();
+    }
+    else
+    {
+        info.bpm = sourceBpm.load() > 0.0 ? sourceBpm.load() : 120.0;
+        info.numerator = sourceMeterNumerator.load();
+        info.denominator = sourceMeterDenominator.load();
+        info.barOne = sourceBarOne.load();
+    }
+
+    return info;
 }
 
 StemLabGridInfo StemLabAudioProcessor::getWaveformGridInfo() const
@@ -2073,6 +2367,18 @@ void StemLabAudioProcessor::soloStemForExport(int index)
 
     setStatus("Solo export: " + getStemName(index) +
               " (right-click again to restore previous selection)");
+}
+
+bool StemLabAudioProcessor::isStemSoloedForExport(int index) const
+{
+    const juce::ScopedLock soloLock(exportSoloLock);
+    return exportSoloActive && !exportSoloRecursive && exportSoloStemIndex == index;
+}
+
+bool StemLabAudioProcessor::isRecursiveStemSoloedForExport(const juce::String& itemId) const
+{
+    const juce::ScopedLock soloLock(exportSoloLock);
+    return exportSoloActive && exportSoloRecursive && exportSoloRecursiveId == itemId;
 }
 
 void StemLabAudioProcessor::soloRecursiveStemForExport(const juce::String& itemId)
@@ -2370,6 +2676,13 @@ StemLabMidiInfo StemLabAudioProcessor::getMidiInfo(const juce::String& id) const
     const juce::ScopedLock lock(midiInfoLock);
     const auto found = midiInfos.find(id.toStdString());
     return found != midiInfos.end() ? found->second : StemLabMidiInfo{};
+}
+
+size_t StemLabAudioProcessor::getMidiNoteCount(const juce::String& id) const
+{
+    const juce::ScopedLock lock(midiInfoLock);
+    const auto found = midiInfos.find(id.toStdString());
+    return found != midiInfos.end() ? found->second.notes.size() : 0;
 }
 
 bool StemLabAudioProcessor::hasMidiInfo(const juce::String& id) const
@@ -2727,17 +3040,29 @@ bool StemLabAudioProcessor::startThreadedInputCapture(const juce::String& prefix
         return false;
     }
 
+    // The FIFO is the whole margin against disk jitter: once it is full,
+    // write() discards blocks rather than waiting. 32768 samples was 0.68 s at
+    // 48 kHz, inside the range of an ordinary flush stall, so budget two
+    // seconds at whatever rate the device is actually running.
+    const int captureFifoSamples =
+        juce::jmax(32768, static_cast<int>(currentSampleRate * 2.0));
+
     threadedWriter = std::make_unique<juce::AudioFormatWriter::ThreadedWriter>(
-        formatWriter.release(), diskWriterThread, 32768);
+        formatWriter.release(), diskWriterThread, captureFifoSamples);
 
     {
         const juce::ScopedLock lock(stateLock);
         captureFile = recordingFile;
-        lastJobDirectory = {};
-        engineLog.clear();
+        // juce::File() rather than {}: GCC finds the brace-initialiser
+        // ambiguous across File's constructors, which is what stopped this
+        // file compiling on Linux.
+        lastJobDirectory = juce::File();
+        engineLogChunks.clear();
+        engineLogBytes = 0;
     }
 
     capturedSamples.store(0);
+    droppedCaptureSamples.store(0);
     inputDurationSeconds.store(0.0);
     captureStartPpq.store(juce::jmax(0.0, startPpq));
     engineCompletedSuccessfully.store(false);
@@ -2765,7 +3090,15 @@ void StemLabAudioProcessor::stopStandaloneRecording()
 
     if (recordingFile.existsAsFile() && setStandaloneInputFile(recordingFile))
     {
-        setStatus("Input recording ready");
+        // A short recording that reads as clean is worse than a loud
+        // failure: the audio is gone either way, but only one of the
+        // two tells the user the take is not the one they played.
+        if (const auto dropped = droppedCaptureSamples.load(); dropped > 0)
+            setStatus("Input recording ready - "
+                      + describeDroppedCapture(dropped, currentSampleRate)
+                      + " was lost, the recording disk could not keep up");
+        else
+            setStatus("Input recording ready");
     }
     else
     {
@@ -2809,7 +3142,15 @@ void StemLabAudioProcessor::stopHostAudioCapture()
     if (recordingFile.existsAsFile() && recordingFile.getSize() > 44 &&
         setInputAudioFile(recordingFile, captureStartPpq.load(), "Host audio capture"))
     {
-        setStatus("Host audio capture ready");
+        // A short recording that reads as clean is worse than a loud
+        // failure: the audio is gone either way, but only one of the
+        // two tells the user the take is not the one they played.
+        if (const auto dropped = droppedCaptureSamples.load(); dropped > 0)
+            setStatus("Host audio capture ready - "
+                      + describeDroppedCapture(dropped, currentSampleRate)
+                      + " was lost, the recording disk could not keep up");
+        else
+            setStatus("Host audio capture ready");
     }
     else
     {
@@ -2826,7 +3167,7 @@ bool StemLabAudioProcessor::startSystemAudioRecording()
 
     stopStandalonePlayback();
 
-#if JUCE_WINDOWS
+#if JUCE_WINDOWS || JUCE_LINUX
     if (systemLoopbackThread != nullptr)
     {
         systemLoopbackThread->signalThreadShouldExit();
@@ -2846,11 +3187,16 @@ bool StemLabAudioProcessor::startSystemAudioRecording()
     {
         const juce::ScopedLock lock(stateLock);
         captureFile = recordingFile;
-        lastJobDirectory = {};
-        engineLog.clear();
+        // juce::File() rather than {}: GCC finds the brace-initialiser
+        // ambiguous across File's constructors, which is what stopped this
+        // file compiling on Linux.
+        lastJobDirectory = juce::File();
+        engineLogChunks.clear();
+        engineLogBytes = 0;
     }
 
     capturedSamples.store(0);
+    droppedCaptureSamples.store(0);
     inputDurationSeconds.store(0.0);
 
     captureStartPpq.store(isStandaloneApp() ? 0.0 : juce::jmax(0.0, lastKnownHostPpq.load()));
@@ -2863,18 +3209,22 @@ bool StemLabAudioProcessor::startSystemAudioRecording()
 
     systemLoopbackThread = std::make_unique<StemLabSystemLoopbackThread>(*this, recordingFile);
 
+#if JUCE_WINDOWS
     setStatus("Recording system audio - Windows default output");
+#else
+    setStatus("Recording system audio - default output monitor");
+#endif
     systemLoopbackThread->startThread();
     return true;
 #else
-    setStatus("System audio recording is currently Windows-only");
+    setStatus("System audio recording is not supported on this platform");
     return false;
 #endif
 }
 
 void StemLabAudioProcessor::stopSystemAudioRecording()
 {
-#if JUCE_WINDOWS
+#if JUCE_WINDOWS || JUCE_LINUX
     if (standaloneRecordingMode.load() != recordingSystem && systemLoopbackThread == nullptr)
     {
         return;
@@ -2899,7 +3249,15 @@ void StemLabAudioProcessor::stopSystemAudioRecording()
     if (successful && recordingFile.existsAsFile() && recordingFile.getSize() > 44 &&
         setInputAudioFile(recordingFile, captureStartPpq.load(), "System audio recording"))
     {
-        setStatus("System audio recording ready");
+        // A short recording that reads as clean is worse than a loud
+        // failure: the audio is gone either way, but only one of the
+        // two tells the user the take is not the one they played.
+        if (const auto dropped = droppedCaptureSamples.load(); dropped > 0)
+            setStatus("System audio recording ready - "
+                      + describeDroppedCapture(dropped, currentSampleRate)
+                      + " was lost, the recording disk could not keep up");
+        else
+            setStatus("System audio recording ready");
     }
     else if (!getStatus().startsWithIgnoreCase("System audio recording failed"))
     {
@@ -2987,6 +3345,21 @@ double StemLabAudioProcessor::getCapturedSeconds() const noexcept
 
         if (duration > 0.0)
             return duration;
+    }
+
+    /*
+        System capture opens the device at its own rate, which is not
+        necessarily the rate the host prepared this plugin at - the Linux
+        monitor source is always 48 kHz. Reading the duration off
+        currentSampleRate would then be wrong by whatever the two differ by,
+        so the capture publishes the rate it actually opened.
+    */
+    if (standaloneRecordingMode.load() == recordingSystem)
+    {
+        const auto captureRate = systemCaptureSampleRate.load();
+
+        if (captureRate > 0.0)
+            return static_cast<double>(capturedSamples.load()) / captureRate;
     }
 
     if (currentSampleRate <= 0.0)
@@ -3279,7 +3652,8 @@ bool StemLabAudioProcessor::launchSeparationAndExport()
     {
         const juce::ScopedLock lock(stateLock);
         lastJobDirectory = job;
-        engineLog.clear();
+        engineLogChunks.clear();
+        engineLogBytes = 0;
     }
 
     if (isAbletonHost())
@@ -3947,7 +4321,7 @@ void StemLabAudioProcessor::finishCancelledJob(const juce::File& cleanupDirector
         engineCompletedSuccessfully.store(false);
         const juce::ScopedLock lock(stateLock);
         if (lastJobDirectory == cleanupDirectory)
-            lastJobDirectory = {};
+            lastJobDirectory = juce::File();
     }
 
     engineProgress.store(0.0);
@@ -4052,7 +4426,27 @@ void StemLabAudioProcessor::postUiStatus(const juce::String& message) { setStatu
 juce::String StemLabAudioProcessor::getEngineLog() const
 {
     const juce::ScopedLock lock(stateLock);
-    return engineLog;
+
+    // Joined through a stream rather than String::operator+=, which
+    // re-measures the accumulated text on every append.
+    juce::MemoryOutputStream joined(engineLogBytes + 1);
+
+    for (const auto& chunk : engineLogChunks)
+        joined << chunk;
+
+    // Decoded explicitly rather than through toString(), which sniffs the
+    // leading bytes for a byte-order mark the engine's output never has.
+    return juce::String::fromUTF8(static_cast<const char*>(joined.getData()),
+                                  static_cast<int>(joined.getDataSize()));
+}
+
+bool StemLabAudioProcessor::hasEngineLog() const
+{
+    // appendEngineLog never stores an empty chunk, so emptiness here is the
+    // same answer getEngineLog().isNotEmpty() gives - without the join. The
+    // settings menu asks this every time it is built.
+    const juce::ScopedLock lock(stateLock);
+    return !engineLogChunks.empty();
 }
 
 juce::File StemLabAudioProcessor::getLastJobDirectory() const
@@ -4145,13 +4539,21 @@ void StemLabAudioProcessor::appendEngineLog(const juce::String& text)
 {
     {
         const juce::ScopedLock lock(stateLock);
-        engineLog += text;
 
-        constexpr int maxLogCharacters = 50000;
+        // Appending to one juce::String cost a strlen, an exact-fit realloc
+        // and a full copy per line, and the character-count trim then walked
+        // every code point of the 50 KB cap on every line after that. Whole
+        // chunks leave the front instead, so the cost of a line no longer
+        // depends on how much has been logged.
+        engineLogBytes += static_cast<size_t>(text.getNumBytesAsUTF8());
+        engineLogChunks.push_back(text);
 
-        if (engineLog.length() > maxLogCharacters)
+        constexpr size_t maxLogBytes = 50000;
+
+        while (engineLogBytes > maxLogBytes && engineLogChunks.size() > 1)
         {
-            engineLog = engineLog.substring(engineLog.length() - maxLogCharacters);
+            engineLogBytes -= static_cast<size_t>(engineLogChunks.front().getNumBytesAsUTF8());
+            engineLogChunks.pop_front();
         }
     }
 
@@ -4759,7 +5161,13 @@ juce::String StemLabAudioProcessor::discoverEngineCommand() const
 
             // Development fallbacks.
             ".venv/Scripts/stemlab-plugin-job.exe", ".venv/Scripts/stemlab-plugin-job",
-            "venv/Scripts/stemlab-plugin-job.exe", "venv/Scripts/stemlab-plugin-job"};
+            "venv/Scripts/stemlab-plugin-job.exe", "venv/Scripts/stemlab-plugin-job",
+
+            // The same two layouts as they exist off Windows: a portable
+            // runtime keeps its interpreter in Engine/bin, and a venv puts
+            // its console scripts in bin rather than Scripts.
+            "Engine/bin/python3", "engine/bin/python3",
+            ".venv/bin/stemlab-plugin-job", "venv/bin/stemlab-plugin-job"};
 
         for (int depth = 0; depth < 10 && root.exists(); ++depth)
         {
@@ -4820,6 +5228,37 @@ juce::String StemLabAudioProcessor::discoverEngineCommand() const
         if (installedRuntime.existsAsFile())
             return installedRuntime.getFullPathName();
     }
+
+#if ! JUCE_WINDOWS
+    {
+        /*
+            The XDG counterpart of the LOCALAPPDATA pointer above: the Linux
+            backend installer (scripts/linux_backend.sh) writes the path of
+            the interpreter it just built here, because a DAW started from a
+            desktop launcher does not inherit the shell's PATH and would
+            otherwise never find it.
+        */
+        const auto xdgConfig =
+            juce::SystemStats::getEnvironmentVariable("XDG_CONFIG_HOME", {}).trim();
+
+        const auto configHome =
+            juce::File::isAbsolutePath(xdgConfig)
+                ? juce::File(xdgConfig)
+                : juce::File::getSpecialLocation(juce::File::userHomeDirectory)
+                      .getChildFile(".config");
+
+        const auto portablePointer =
+            configHome.getChildFile("FI-STEM").getChildFile("portable_engine_path.txt");
+
+        if (portablePointer.existsAsFile())
+        {
+            const juce::File portableRuntime(portablePointer.loadFileAsString().trim());
+
+            if (portableRuntime.existsAsFile())
+                return portableRuntime.getFullPathName();
+        }
+    }
+#endif
 
 #ifdef STEMLAB_DEV_REPO_ROOT
     {
@@ -4906,6 +5345,27 @@ juce::String StemLabAudioProcessor::getSeparatorEngineId() const
     }
 }
 
+juce::String StemLabAudioProcessor::getSeparatorEngineMenuName(int index) const
+{
+    const auto previous = separatorEngineIndex.load();
+    const_cast<StemLabAudioProcessor*>(this)->separatorEngineIndex.store(
+        juce::jlimit(0, separatorEngineCount - 1, index));
+    const auto name = getSeparatorEngineDisplayName();
+    const_cast<StemLabAudioProcessor*>(this)->separatorEngineIndex.store(previous);
+
+    return name;
+}
+
+juce::String StemLabAudioProcessor::getSeparatorEngineShortName(int index) const
+{
+    // The header chip is narrower than a menu row, so the name is cut at its
+    // first qualifier rather than ellipsised mid-word.
+    const auto full = getSeparatorEngineMenuName(index);
+    const auto cut = full.indexOfChar('(');
+
+    return cut > 0 ? full.substring(0, cut).trim() : full;
+}
+
 juce::String StemLabAudioProcessor::getSeparatorEngineDisplayName() const
 {
     switch (getSeparatorEngineIndex())
@@ -4944,6 +5404,7 @@ void StemLabAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
     rootObject->setProperty("analysisMode", sourceAnalysisMode.load());
     rootObject->setProperty("tempoInterpretation", tempoInterpretation.load());
     rootObject->setProperty("waveformGridMode", waveformGridMode.load());
+    rootObject->setProperty("waveformZoom", waveformZoom.load());
     rootObject->setProperty("manualGridBpm", manualGridBpm.load());
     rootObject->setProperty("manualGridNumerator", manualGridNumerator.load());
     rootObject->setProperty("manualGridDenominator", manualGridDenominator.load());
@@ -5062,9 +5523,12 @@ void StemLabAudioProcessor::setStateInformation(const void* data, int sizeInByte
 
     if (object->hasProperty("waveformGridMode"))
         waveformGridMode.store(juce::jlimit(
-            static_cast<int>(gridHost), static_cast<int>(gridManual),
+            static_cast<int>(gridHost), static_cast<int>(gridOff),
             static_cast<int>(object->getProperty("waveformGridMode"))));
 
+    if (object->hasProperty("waveformZoom"))
+        waveformZoom.store(juce::jlimit(minWaveformZoom, maxWaveformZoom,
+                                        static_cast<double>(object->getProperty("waveformZoom"))));
     if (object->hasProperty("manualGridBpm"))
         manualGridBpm.store(
             juce::jlimit(20.0, 400.0, static_cast<double>(object->getProperty("manualGridBpm"))));
